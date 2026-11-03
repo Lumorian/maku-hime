@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEmoteCatalog, type EmoteCatalog } from "../emotes";
 import { useStore } from "../store";
 import type { ChatEmoticon, EnterKind, Event, GuardLevel, Medal, UiConfig, User } from "../types";
-import { cn, formatPrice, GUARD_LABEL, safeImageUrl, splitChatText } from "../util";
+import { cn, emoteImageUrl, formatPrice, GUARD_LABEL, safeImageUrl, splitChatText } from "../util";
 
 // 稳定的空数组引用：selector 每次返回新对象会让 useSyncExternalStore 死循环
 const EMPTY_EVENTS: Event[] = [];
@@ -37,6 +38,8 @@ const WHEEL_ROWS = 3;
 /** 弹幕墙：官方 chat-history-panel 的排版，加上自动跟随与「N 条新弹幕」提示。 */
 export function Wall({ roomId, config, className, bare, showMeta, variant = "panel" }: WallProps) {
   const bili = variant === "bili";
+  // 本地表情目录：B 站没展开的表情标记（装扮 / IP 联动 / 部分新小黄脸）靠它换成图
+  const catalog = useEmoteCatalog(roomId);
   const events = useStore((state) => state.events[roomId] ?? EMPTY_EVENTS);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
@@ -284,7 +287,14 @@ export function Wall({ roomId, config, className, bare, showMeta, variant = "pan
       <div className="wall-scroll" ref={scrollRef} onScroll={handleScroll}>
         <div className={cn("wall-inner", config.compact && "is-compact")}>
           {rows.map((event) => (
-            <EventRow key={event.id} event={event} config={config} showMeta={showMeta} bili={bili} />
+            <EventRow
+              key={event.id}
+              event={event}
+              config={config}
+              showMeta={showMeta}
+              bili={bili}
+              catalog={catalog}
+            />
           ))}
           {rows.length === 0 && (
             <div className="wall-empty">
@@ -325,15 +335,17 @@ function EventRow({
   config,
   showMeta,
   bili,
+  catalog,
 }: {
   event: Event;
   config: UiConfig;
   showMeta?: boolean;
   bili?: boolean;
+  catalog?: EmoteCatalog;
 }) {
   switch (event.type) {
     case "chat":
-      return <ChatRow event={event} config={config} bili={bili} />;
+      return <ChatRow event={event} config={config} bili={bili} catalog={catalog} />;
     case "gift":
       return <GiftRow event={event} config={config} bili={bili} />;
     case "guard":
@@ -381,16 +393,18 @@ function ChatRow({
   event,
   config,
   bili,
+  catalog,
 }: {
   event: Extract<Event, { type: "chat" }>;
   config: UiConfig;
   bili?: boolean;
+  catalog?: EmoteCatalog;
 }) {
   const { user, text, emoticon, emots } = event;
   // 表情图片地址来自远端，先过一遍白名单再交给 <img>
-  const emoticonSrc = safeImageUrl(emoticon);
-  // 正文里的 [滑稽] 这类内联小表情：B 站只给对照表，需要自己替换成图
-  const segments = splitChatText(text, emots);
+  const emoticonSrc = emoteImageUrl(emoticon);
+  // 正文里的 [滑稽] 这类表情标记：先查 B 站给的 emots 对照表，再查本地目录
+  const segments = splitChatText(text, emots, catalog);
   return (
     <div className="chat-item item-chat">
       {config.show_avatar && <Avatar user={user} />}
@@ -429,7 +443,7 @@ function ChatRow({
 
 /** 正文里的行内小表情：尺寸跟着行高走，太大的图按行高缩放。 */
 function EmoteImage({ emote }: { emote: ChatEmoticon }) {
-  const src = safeImageUrl(emote.url);
+  const src = emoteImageUrl(emote.url);
   if (!src) return <span>{emote.text}</span>;
   return (
     <img

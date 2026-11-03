@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
+  emoteImageUrl,
   eventSummary,
   formatCount,
   formatPrice,
@@ -197,5 +198,48 @@ describe("splitChatText", () => {
   it("缺地址的表情当成普通文字，不渲染破图", () => {
     const segments = splitChatText("[滑稽]", [{ ...emote("[滑稽]"), url: "" }]);
     expect(segments).toEqual([{ kind: "text", value: "[滑稽]" }]);
+  });
+});
+
+describe("splitChatText 与本地表情目录", () => {
+  it("emots 里没有的表情，用本地目录补成图", () => {
+    const catalog = {
+      "[doge_金箍]": {
+        text: "[doge_金箍]",
+        url: "https://i0.hdslb.com/bfs/emote/aadaca.png",
+        width: 0,
+        height: 0,
+      },
+    };
+    const segments = splitChatText("[doge_金箍][doge_金箍]", [], catalog);
+    expect(segments).toHaveLength(2);
+    expect(segments.every((s) => s.kind === "emote")).toBe(true);
+  });
+
+  it("B 站给的 emots 优先于本地目录", () => {
+    const catalog = {
+      "[滑稽]": { text: "[滑稽]", url: "https://i0.hdslb.com/bfs/local.png", width: 0, height: 0 },
+    };
+    const segments = splitChatText(
+      "[滑稽]",
+      [{ text: "[滑稽]", url: "https://i0.hdslb.com/bfs/remote.png", width: 20, height: 20 }],
+      catalog,
+    );
+    expect(segments[0]).toMatchObject({
+      kind: "emote",
+      emote: { url: "https://i0.hdslb.com/bfs/remote.png" },
+    });
+  });
+
+  it("目录里没有的标记保持原文（不允许出现碎图）", () => {
+    const segments = splitChatText("好耶[未知表情]", [], {});
+    expect(segments).toEqual([{ kind: "text", value: "好耶[未知表情]" }]);
+  });
+
+  it("颜文字这种「url 其实是文字」的条目不会变成碎图", () => {
+    expect(emoteImageUrl("( ゜- ゜)つロ")).toBeUndefined();
+    expect(emoteImageUrl("https://i0.hdslb.com/bfs/emote/aadaca.png")).toBe(
+      "https://i0.hdslb.com/bfs/emote/aadaca.png",
+    );
   });
 });

@@ -161,8 +161,7 @@ fn parse_live(value: &Value) -> Result<Vec<EmoticonPackage>> {
                 id,
                 unique_name,
                 text,
-                // B 站有时下发 http 图床地址，统一升级成 https，避免 https 页面被混合内容拦住
-                url: url.replacen("http://", "https://", 1),
+                url: image_url(url),
                 width: item.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
                 height: item.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
                 perm: item.get("perm").and_then(Value::as_i64).unwrap_or(0),
@@ -220,7 +219,7 @@ fn parse_comment(value: &Value) -> Result<Vec<EmoticonPackage>> {
                 id: item.get("id").and_then(Value::as_u64).unwrap_or(0),
                 unique_name: String::new(),
                 text,
-                url: url.replacen("http://", "https://", 1),
+                url: image_url(url),
                 width: 0,
                 height: 0,
                 perm: 0,
@@ -241,6 +240,22 @@ fn parse_comment(value: &Value) -> Result<Vec<EmoticonPackage>> {
         });
     }
     Ok(result)
+}
+
+/// 归一化表情图地址。
+///
+/// B 站偶尔下发 http 图床地址（https 页面会被混合内容拦住），装扮包还可能是
+/// `/bfs/garb/...` 这种相对的图床路径，直接丢给前端会拼到本地服务上变成碎图。
+fn image_url(raw: &str) -> String {
+    let url = raw.trim();
+    let url = if let Some(rest) = url.strip_prefix("//") {
+        format!("https://{rest}")
+    } else if url.starts_with("/bfs/") || url.starts_with("/garb/") {
+        format!("https://i0.hdslb.com{url}")
+    } else {
+        url.to_string()
+    };
+    url.replacen("http://", "https://", 1)
 }
 
 /// 去掉同图的重复项（两个接口偶尔会下发同一套表情）。

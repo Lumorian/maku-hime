@@ -208,6 +208,20 @@ impl HttpClient {
         Ok(serde_json::from_str(&text)?)
     }
 
+    /// POST 表单，并按 WBI 规则签名（发送弹幕 / 发表情用）。
+    ///
+    /// B 站对 `msg/send` 的处理是「先看签名，再决定认不认表情」：不带 `wts` / `w_rid`
+    /// 的请求照样 `code=0`，但正文里的 `[滑稽]` 会被当成普通字符存下来，
+    /// 直播间里只剩一串 `[包名_表情名]` 文本；带上签名后服务端才会把它展开成表情
+    /// （回推 / 历史里出现 `emots` 对照表）。实测记录见
+    /// `docs/research/bilibili-protocol.md` 第 7.1.1 节。
+    pub async fn post_form_signed(&self, url: &str, form: &[(String, String)]) -> Result<Value> {
+        let mixin = self.wbi_mixin().await?;
+        let (mut pairs, w_rid) = sign_pairs(form, &mixin, now_secs());
+        pairs.push(("w_rid".to_string(), w_rid));
+        self.post_form_as(url, &pairs, UA).await
+    }
+
     /// GET 原始字节（下载封面用），超过 limit 直接失败。
     pub async fn get_bytes(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
         let response = self.request(reqwest::Method::GET, url).send().await?;
@@ -469,25 +483,46 @@ impl HttpClient {
 /// 用给定的 mixin key 对 URL 签名（抽出来便于单元测试）。
 pub fn sign_with_mixin(url: &str, mixin: &str, wts: u64) -> Result<String> {
     let parsed = Url::parse(url).map_err(|e| Error::other(format!("URL 解析失败: {e}")))?;
-    let mut pairs: Vec<(String, String)> = parsed
+    let pairs: Vec<(String, String)> = parsed
         .query_pairs()
-        .map(|(k, v)| (strip_unwanted(&k), strip_unwanted(&v)))
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
-    pairs.push(("wts".to_string(), wts.to_string()));
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let (signed, w_rid) = sign_pairs(&pairs, mixin, wts);
 
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    serializer.extend_pairs(signed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let query = serializer.finish();
+
+    let mut out = parsed.clone();
+    out.set_query(Some(&query));
+    Ok(format!("{}&w_rid={}", out.as_str(), w_rid))
+}
+
+/// 把一组参数按 WBI 规则签名，返回「排好序、并且已经带上 wts 的参数」与 `w_rid`。
+///
+/// 签名口径与 URL 版完全一致（参数排序 → `wts` 一起排序 → 拼查询串 → 追加密钥求 md5），
+/// 只是输出的是参数表而不是 URL：POST 表单要把 `w_rid` 放进 body 里。
+/// 剔除 `!'()*` 与 B 站的口径对齐（见 wbi.md 的 `chr_filter`）。
+pub fn sign_pairs(
+    pairs: &[(String, String)],
+    mixin: &str,
+    wts: u64,
+) -> (Vec<(String, String)>, String) {
+    let mut signed: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| (strip_unwanted(k), strip_unwanted(v)))
+        .collect();
+    signed.push(("wts".to_string(), wts.to_string()));
+    signed.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.extend_pairs(signed.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let query = serializer.finish();
 
     let mut hasher = Md5::new();
     hasher.update(query.as_bytes());
     hasher.update(mixin.as_bytes());
-    let w_rid = format!("{:x}", hasher.finalize());
-
-    let mut out = parsed.clone();
-    out.set_query(Some(&query));
-    Ok(format!("{}&w_rid={}", out.as_str(), w_rid))
+    (signed, format!("{:x}", hasher.finalize()))
 }
 
 fn strip_unwanted(raw: &str) -> String {
@@ -633,6 +668,41 @@ fn build_public_client(pin: Option<&(String, SocketAddr)>) -> Result<reqwest::Cl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn form_signature_matches_url_signature() {
+        // POST 表单和 URL 用的是同一套口径：参数排序（含 wts）→ 拼串 → 加密钥取 md5
+        // 调用方不要自己塞 wts：sign_pairs 会补上（重复会导致签名对不上）
+        let pairs = vec![
+            ("msg".to_string(), "[滑稽]".to_string()),
+            ("roomid".to_string(), "42".to_string()),
+        ];
+        let (signed, w_rid) = sign_pairs(&pairs, "ea1db124af3c7062474693fa704f4ff8", 1_792_951_565);
+        // wts 只保留一份，且排在排序后的正确位置
+        assert_eq!(
+            signed
+                .iter()
+                .filter(|(k, _)| k == "wts")
+                .count(),
+            1
+        );
+        let query = signed
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        assert!(query.starts_with("msg="));
+        assert!(query.contains("&roomid=42&wts=1792951565"));
+        assert_eq!(w_rid.len(), 32);
+        // URL 版本对同样的参数算出同一个 w_rid
+        let url = sign_with_mixin(
+            "https://api.live.bilibili.com/msg/send?msg=%5B%E6%BB%91%E7%A8%BD%5D&roomid=42",
+            "ea1db124af3c7062474693fa704f4ff8",
+            1_792_951_565,
+        )
+        .unwrap();
+        assert!(url.ends_with(&w_rid), "URL 与表单的签名口径应当一致");
+    }
 
     #[test]
     fn wbi_signature_matches_reference_algorithm() {

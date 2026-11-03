@@ -115,6 +115,59 @@ fn cookie_value(cookie: &str, name: &str) -> Option<String> {
     })
 }
 
+/// B 站服务端单条弹幕的**原始字符**上限。
+///
+/// 实测（真实房间 1813444381，每 7 秒一条）：
+/// - 13 个 `[滑稽]`（52 字符）+ 2 个字 = 54 字符：通过；
+/// - 13 个 `[滑稽]` + 3 个字 = 55 字符、14 个表情（56 字符）：`1003212 超出限制长度`。
+///
+/// 也就是表情在显示上算 1 个字，但**原始字符照样占位**：一条消息能塞几个表情
+/// 是被这个上限卡住的（`[滑稽]` 占 4 个字符，所以一条最多十三个）。
+pub const CHAT_RAW_MAX: usize = 54;
+
+/// 表情标记最多这么长（B 站的表情名都远小于这个数）。
+const EMOTE_TOKEN_MAX_CHARS: usize = 30;
+
+/// `[表情]` 标记的长度（含方括号）；不是表情标记时返回 `None`。
+fn emote_token_len(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'[') {
+        return None;
+    }
+    let end_limit = (start + EMOTE_TOKEN_MAX_CHARS + 2).min(chars.len());
+    for end in start + 1..end_limit {
+        match chars[end] {
+            ']' => return (end > start + 1).then_some(end - start + 1),
+            // 中间又冒出方括号，说明这不是一个合法表情标记
+            '[' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 弹幕的「显示长度」：`[表情]` 记 1 个字，其他字符各记 1 个字。
+///
+/// 这就是官方输入框 `n/20` 的口径：`[滑稽][滑稽][滑稽]` 是 3 个字，不是 18 个。
+/// 旧实现按原始字符数算，导致插几个表情就顶满 20 字上限。
+pub fn display_len(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut count = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        match emote_token_len(&chars, index) {
+            Some(len) => {
+                count += 1;
+                index += len;
+            }
+            None => {
+                count += 1;
+                index += 1;
+            }
+        }
+    }
+    count
+}
+
 /// 发送前能本地发现的错误就不打网络请求。
 pub fn validate(text: &str, config: &SendConfig) -> Result<()> {
     let trimmed = text.trim();
@@ -124,27 +177,47 @@ pub fn validate(text: &str, config: &SendConfig) -> Result<()> {
             message: "弹幕内容不能为空".into(),
         });
     }
-    let length = trimmed.chars().count();
+    let length = display_len(trimmed);
     if length > config.max_length {
         return Err(Error::Send {
             code: -2,
-            message: format!("弹幕最多 {} 个字，当前 {} 个字", config.max_length, length),
+            message: format!(
+                "弹幕最多 {} 个字（表情算 1 个字），当前 {} 个字",
+                config.max_length, length
+            ),
+        });
+    }
+    // 表情虽然只算 1 个字，原始字符照样占位：B 站按字符数也有硬上限
+    let raw = trimmed.chars().count();
+    if raw > CHAT_RAW_MAX {
+        return Err(Error::Send {
+            code: -2,
+            message: format!(
+                "一条弹幕最多 {CHAT_RAW_MAX} 个字符（表情本身也占字符），当前 {raw} 个；少放几个表情试试"
+            ),
         });
     }
     Ok(())
 }
 
-/// 表情文本的硬上限：B 站面板里的表情名都远小于这个数。
-const EMOTE_TEXT_MAX_CHARS: usize = 64;
+/// 表情文本的硬上限（表情名本身远小于这个数，这里跟 B 站的原始字符上限对齐）。
+const EMOTE_TEXT_MAX_CHARS: usize = CHAT_RAW_MAX;
+
+/// 弹幕发送接口（唯一的发送入口，表情也走这里）。
+const SEND_URL: &str = "https://api.live.bilibili.com/msg/send";
 
 /// 弹幕发送接口的公共表单。
+///
+/// 字段照官方网页的请求拼：除了 B 站必须的那几个，还补上 `reply_mid` / `jumpfrom` /
+/// `web_location` / `statistics`。这几个值本身不参与业务，但和 WBI 签名一起构成
+/// 「这是一次正常的网页发送」的请求形状——见 [send_emoticon] 的说明。
 fn base_form(
     credentials: &Credentials,
     room_id: u64,
     config: &SendConfig,
     msg: &str,
-) -> Vec<(&'static str, String)> {
-    vec![
+) -> Vec<(String, String)> {
+    [
         ("color", config.color.to_string()),
         ("fontsize", config.font_size.to_string()),
         ("mode", config.mode.to_string()),
@@ -154,10 +227,20 @@ fn base_form(
         ("bubble", "0".to_string()),
         ("csrf", credentials.bili_jct.clone()),
         ("csrf_token", credentials.bili_jct.clone()),
+        ("reply_mid", "0".to_string()),
+        ("jumpfrom", "0".to_string()),
+        ("web_location", "444.8".to_string()),
+        ("statistics", r#"{"appId":100,"platform":5}"#.to_string()),
     ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect()
 }
 
 /// 发送一条弹幕。
+///
+/// 正文里可以直接写表情文本（`[滑稽]`、`[doge_金箍]` 这种），B 站会自己认；
+/// 前提是这次请求带 WBI 签名，见 [send_emoticon]。
 pub async fn send_danmaku(
     http: &HttpClient,
     credentials: &Credentials,
@@ -172,23 +255,28 @@ pub async fn send_danmaku(
     http.set_cookie(credentials.cookie());
 
     let form = base_form(credentials, room_id, config, text);
-    let value = http
-        .post_form("https://api.live.bilibili.com/msg/send", &form)
-        .await?;
+    let value = http.post_form_signed(SEND_URL, &form).await?;
     check_send_response(&value)
 }
 
 /// 发送一条表情弹幕。
 ///
-/// **有文本就按纯文本发**——这是对真实接口验证过的结论：
-/// 通用表情（`official_332`，文本「冲鸭」）和小黄脸（`[滑稽]`）只要把文本发出去，
-/// B 站服务端自己就会把它识别成表情（前者回推 `dm_type=1` + 大表情对象，
-/// 后者回推行内小表情），直播间里正常显示成图。
+/// **有文本就按文本发**，让 B 站服务端自己去认表情。这条路能走通的关键是
+/// **请求必须带 WBI 签名**（[HttpClient::post_form_signed]）：实测同一个账号、
+/// 同一个房间、同一条 `[滑稽]`——
 ///
-/// 反过来，客户端主动带 `dm_type=1` + `emoticon_unique` 会被 B 站一律拒绝
-/// （`10203 表情发送失败`，换任何参数组合、加不加 wbi 签名都一样），
-/// 只有官方客户端/直播姬那条链路能发。所以这里不再自作聪明地拼大表情参数，
-/// 只有「没有文本、只有标识」的表情才走 `dm_type=1`。
+/// - 不带 `wts` / `w_rid`：`code=0` 但历史里 `dm_type=0`、`emots=null`，
+///   直播间（官方网页 / 手机 / 本客户端）都只显示 `[滑稽]` 这串字；
+/// - 带上签名：历史里出现 `emots={"[滑稽]": "emoji_219"}`，各端都渲染成表情图。
+///
+/// 也就是旧版「只发文本就够了」的结论不成立：它当时缺少签名，所以永远不展开。
+/// 现在的组合是「文本 + WBI 签名 + 网页字段」，B 站认哪些表情由它自己的白名单决定
+/// （老牌小黄脸如 `[滑稽]` / `[笑哭]` / `[吃瓜]` 都认；部分新表情、`tv_` 系列、
+/// IP 联动与装扮包不认，只能在本客户端内用本地表情目录兜底渲染）。
+///
+/// 反过来，客户端自己拼 `dm_type=1` + `emoticon_unique` 依然一律 `10203
+/// 表情发送失败`（换 `emoticonOptions`、snake/camel、带 `emoticon_id` 都一样），
+/// 只有官方客户端那条链路能发大表情。所以这里只在「连文本都没有」时才退回 `dm_type=1`。
 pub async fn send_emoticon(
     http: &HttpClient,
     credentials: &Credentials,
@@ -222,17 +310,15 @@ pub async fn send_emoticon(
     let mut form = base_form(credentials, room_id, config, text);
     if text.is_empty() {
         // 兜底路径：没有任何文本的表情，只能靠标识让 B 站认出来
-        form.push(("dm_type", "1".to_string()));
-        form.push(("emoticon_unique", unique.to_string()));
+        form.push(("dm_type".to_string(), "1".to_string()));
+        form.push(("emoticon_unique".to_string(), unique.to_string()));
         if id > 0 {
-            form.push(("emoticon_id", id.to_string()));
+            form.push(("emoticon_id".to_string(), id.to_string()));
         }
     }
-    let value = http
-        .post_form("https://api.live.bilibili.com/msg/send", &form)
-        .await?;
+    let value = http.post_form_signed(SEND_URL, &form).await?;
     if let Err(err) = check_send_response(&value) {
-        // 表情这条链路依赖 B 站对 dm_type / emoticon_unique 的解释，失败时留下现场
+        // 表情这条链路依赖 B 站对签名 / 表情文本的解释，失败时留下现场
         tracing::warn!(
             room_id,
             unique,
@@ -319,6 +405,34 @@ mod tests {
     }
 
     #[test]
+    fn counts_emote_tokens_as_one_char() {
+        // 官方口径：一个 [表情] 算 1 个字，所以 20 个表情正好顶满 20 字
+        assert_eq!(display_len("[滑稽]"), 1);
+        assert_eq!(display_len("[滑稽][滑稽][滑稽]"), 3);
+        assert_eq!(display_len("好[滑稽]耶"), 3);
+        // 不是表情标记的方括号按普通字符算：[ 和 a 各算 1，后面的 [b] 仍是表情
+        assert_eq!(display_len("[未闭合"), 4);
+        assert_eq!(display_len("[]"), 2);
+        assert_eq!(display_len("[a[b]"), 3);
+    }
+
+    #[test]
+    fn rejects_emote_chains_only_at_the_bilibili_raw_limit() {
+        let config = SendConfig::default();
+        // 13 个表情 = 13 个字（远小于 20），原始 65 个字符也还在 B 站上限内
+        assert!(validate(&"[滑稽]".repeat(13), &config).is_ok());
+        // 14 个表情：显示长度只有 14 个字，但原始 70 个字符超过 B 站上限
+        let err = validate(&"[滑稽]".repeat(14), &config).unwrap_err();
+        match err {
+            Error::Send { code, message } => {
+                assert_eq!(code, -2);
+                assert!(message.contains(&CHAT_RAW_MAX.to_string()), "错误里要写清字符上限");
+            }
+            other => panic!("错误类型不对: {other:?}"),
+        }
+    }
+
+    #[test]
     fn explains_known_codes() {
         assert!(explain(-101, "x").contains("登录"));
         assert!(explain(10031, "x").contains("频繁"));
@@ -328,10 +442,36 @@ mod tests {
 
     #[test]
     fn sends_emotes_by_their_text() {
-        // 有文本的表情按纯文本发（B 站服务端自己渲染成图），不带 dm_type
+        // 有文本的表情按文本发（签名后才由 B 站服务端展开成表情），不带 dm_type
         let form = base_form(&Credentials::default(), 1, &SendConfig::default(), "[滑稽]");
-        assert!(form.iter().any(|(k, v)| *k == "msg" && v == "[滑稽]"));
-        assert!(!form.iter().any(|(k, _)| *k == "dm_type"));
+        assert!(form.iter().any(|(k, v)| k == "msg" && v == "[滑稽]"));
+        assert!(!form.iter().any(|(k, _)| k == "dm_type"));
+    }
+
+    #[test]
+    fn carries_web_fields_the_signature_expects() {
+        // 表单形状要跟官方网页一致：签名覆盖这些字段，少一个就可能被判成非常规请求
+        let creds = Credentials {
+            sessdata: "s".into(),
+            bili_jct: "j".into(),
+            ..Default::default()
+        };
+        let form = base_form(&creds, 42, &SendConfig::default(), "hi");
+        let get = |key: &str| {
+            form.iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("roomid").as_deref(), Some("42"));
+        assert_eq!(get("csrf").as_deref(), Some("j"));
+        assert_eq!(get("csrf_token").as_deref(), Some("j"));
+        assert_eq!(get("reply_mid").as_deref(), Some("0"));
+        assert_eq!(get("jumpfrom").as_deref(), Some("0"));
+        assert_eq!(get("web_location").as_deref(), Some("444.8"));
+        assert_eq!(
+            get("statistics").as_deref(),
+            Some(r#"{"appId":100,"platform":5}"#)
+        );
     }
 
     #[test]

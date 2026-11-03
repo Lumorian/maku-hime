@@ -72,19 +72,35 @@ export type ChatSegment =
   | { kind: "emote"; emote: ChatEmoticon };
 
 /**
- * 把正文按 B 站下发的内联表情标记切开。
+ * 把正文按表情标记切开。
  *
- * `[滑稽]` 这类标记在正文里是普通字符，B 站另外给一张对照表，客户端自己替换成图。
+ * `[滑稽]` 这类标记在正文里是普通字符，B 站另外给一张对照表（`emots`），
+ * 客户端自己替换成图。但对照表只覆盖 B 站服务端展开过的表情：装扮包、IP 联动包、
+ * 部分较新的小黄脸它都不展开（`[doge_金箍]`、`[tv_坏笑]`…），这时候
+ * 直播间里只剩一串文字。`catalog` 是本客户端自己从表情面板建的目录，
+ * 用来补上对照表里缺的那部分。
+ *
  * 匹配时长的标记优先，避免 `[doge]` 把 `[doge_金箍]` 的前缀吃掉。
  */
 export function splitChatText(
   text: string,
   emots: ChatEmoticon[] | null | undefined,
+  catalog?: Record<string, ChatEmoticon> | null,
 ): ChatSegment[] {
-  const usable = (emots ?? [])
-    .filter((emote) => emote && emote.text && emote.url)
-    .slice()
-    .sort((left, right) => right.text.length - left.text.length);
+  const byText = new Map<string, ChatEmoticon>();
+  for (const emote of emots ?? []) {
+    if (!emote?.text || byText.has(emote.text)) continue;
+    if (!emoteImageUrl(emote.url)) continue;
+    byText.set(emote.text, emote);
+  }
+  for (const [key, emote] of Object.entries(catalog ?? {})) {
+    if (byText.has(key)) continue;
+    if (!emoteImageUrl(emote.url)) continue;
+    byText.set(key, emote);
+  }
+  const usable = [...byText.values()].sort(
+    (left, right) => right.text.length - left.text.length,
+  );
   if (!text) return [];
   if (usable.length === 0) return [{ kind: "text", value: text }];
 
@@ -173,6 +189,62 @@ export function safeImageUrl(raw: string | null | undefined): string | undefined
     return undefined;
   }
   return undefined;
+}
+
+/** 一条弹幕里 `[表情]` 这种标记的形态（B 站的表情名不含方括号）。 */
+const EMOTE_TOKEN = /\[[^[\]]{1,30}\]/g;
+
+/**
+ * B 站服务端单条弹幕的**原始字符**上限（实测：54 个字符通过，55 个字符起
+ * `1003212 超出限制长度`）。表情虽然按 1 个字计数，原始字符却照样占位，
+ * 所以一条弹幕能放几个表情是被这个上限卡住的（`[滑稽]` 占 4 个字符，最多十三个）。
+ */
+export const CHAT_RAW_MAX = 54;
+
+/**
+ * 弹幕的「显示长度」：B 站把每个 `[表情]` 记 1 个字，其他字符各记 1 个字。
+ *
+ * 官方输入框的 `n/20` 就是这个口径，所以 `[滑稽][滑稽][滑稽]` 是 3 个字而不是 18 个。
+ */
+export function chatLength(text: string): number {
+  return text.replace(EMOTE_TOKEN, "x").length;
+}
+
+/**
+ * 按上限截断，**不拆开表情标记**（否则会得到 `[doge_金箍][d` 这种半截文本）。
+ *
+ * 同时受「显示长度」和「原始字符」两个约束，跟 B 站的接受范围保持一致。
+ */
+export function clipChat(text: string, maxUnits: number, rawMax: number = CHAT_RAW_MAX): string {
+  let out = "";
+  let units = 0;
+  let index = 0;
+  while (index < text.length) {
+    EMOTE_TOKEN.lastIndex = index;
+    const match = EMOTE_TOKEN.exec(text);
+    const value = match && match.index === index ? match[0] : text[index];
+    const cost = match && match.index === index ? 1 : 1;
+    if (units + cost > maxUnits || out.length + value.length > rawMax) break;
+    out += value;
+    units += cost;
+    index += value.length;
+  }
+  return out;
+}
+
+/** 这条内容能不能发出去（显示长度与原始字符都过）。 */
+export function chatFits(text: string, maxUnits: number, rawMax: number = CHAT_RAW_MAX): boolean {
+  const trimmed = text.trim();
+  return chatLength(trimmed) <= maxUnits && trimmed.length <= rawMax;
+}
+
+/** 表情图地址：只认「看起来是图片」的 http(s) 地址。 */
+export function emoteImageUrl(raw: string | null | undefined): string | undefined {
+  const src = safeImageUrl(raw);
+  if (!src) return undefined;
+  // 颜文字包的 url 字段其实是文字本身，safeImageUrl 会把它当相对路径拼成本地地址，
+  // 直接塞进 src 就是一张碎图。这里按扩展名再筛一次。
+  return /\.(png|jpe?g|gif|webp|avif|bmp)(?:[?#].*)?$/i.test(src) ? src : undefined;
 }
 
 export function cn(...values: Array<string | false | null | undefined>): string {

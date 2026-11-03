@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import type { Emoticon, RoomState, Snapshot } from "../types";
-import { cn } from "../util";
+import { CHAT_RAW_MAX, chatFits, chatLength, clipChat, cn } from "../util";
 import { EmoticonPicker } from "./EmoticonPicker";
 import { IconSmile } from "./icons";
 
@@ -32,9 +32,11 @@ export function OverlayComposer({ room, snapshot, locked, onLogin }: OverlayComp
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const loggedIn = snapshot.login.logged_in;
+  // 显示长度口径跟官方一致：一个 [表情] 算 1 个字
   const maxLength = snapshot.config.send.max_length ?? 20;
   const editable = loggedIn && !locked;
-  const disabled = !editable || sending;
+  const overLimit = !chatFits(text, maxLength);
+  const disabled = !editable || sending || overLimit;
 
   const clearHintTimer = () => {
     if (hintTimer.current != null) {
@@ -65,6 +67,10 @@ export function OverlayComposer({ room, snapshot, locked, onLogin }: OverlayComp
     event.preventDefault();
     const value = text.trim();
     if (!value || disabled) return;
+    if (!chatFits(value, maxLength)) {
+      flashHint({ text: "超出长度限制", error: true });
+      return;
+    }
     setSending(true);
     try {
       await api.send(room.room_id, value);
@@ -97,7 +103,7 @@ export function OverlayComposer({ room, snapshot, locked, onLogin }: OverlayComp
     const input = inputRef.current;
     const start = input?.selectionStart ?? text.length;
     const end = input?.selectionEnd ?? start;
-    const next = `${text.slice(0, start)}${value}${text.slice(end)}`.slice(0, maxLength);
+    const next = clipChat(`${text.slice(0, start)}${value}${text.slice(end)}`, maxLength);
     const caret = Math.min(start + value.length, next.length);
     setText(next);
     flashHint(null);
@@ -132,7 +138,7 @@ export function OverlayComposer({ room, snapshot, locked, onLogin }: OverlayComp
             setText(event.target.value);
             if (hint) flashHint(null);
           }}
-          maxLength={maxLength}
+          maxLength={CHAT_RAW_MAX}
           readOnly={locked}
           disabled={!loggedIn || sending}
           placeholder={placeholder}
@@ -147,7 +153,7 @@ export function OverlayComposer({ room, snapshot, locked, onLogin }: OverlayComp
           editable &&
           text.length > 0 && (
             <span className="bd-count">
-              {text.length}/{maxLength}
+              {chatLength(text)}/{maxLength}
             </span>
           )
         )}

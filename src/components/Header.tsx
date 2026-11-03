@@ -3,7 +3,17 @@ import { api } from "../api";
 import { useStore } from "../store";
 import type { RoomState, Snapshot } from "../types";
 import type { Emoticon } from "../types";
-import { cn, formatCount, liveBadge, onlineLabel, timeAgo } from "../util";
+import {
+  CHAT_RAW_MAX,
+  chatFits,
+  chatLength,
+  clipChat,
+  cn,
+  formatCount,
+  liveBadge,
+  onlineLabel,
+  timeAgo,
+} from "../util";
 import { EmoticonPicker } from "./EmoticonPicker";
 import {
   IconBroadcast,
@@ -178,10 +188,13 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
+  // maxLength 是 B 站的「显示长度」（表情算 1 个字），不是原始字符数：
+  // [滑稽][滑稽][滑稽] 是 3 个字，不是 18 个。
   const maxLength = snapshot?.config.send.max_length ?? 20;
   const loggedIn = snapshot?.login.logged_in ?? false;
-  const disabled = !room || !loggedIn || sending;
-  const remaining = maxLength - text.length;
+  const overLimit = !chatFits(text, maxLength);
+  const disabled = !room || !loggedIn || sending || overLimit;
+  const remaining = maxLength - chatLength(text);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -214,7 +227,8 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
     const input = inputRef.current;
     const start = input?.selectionStart ?? text.length;
     const end = input?.selectionEnd ?? start;
-    const next = `${text.slice(0, start)}${value}${text.slice(end)}`.slice(0, maxLength);
+    // 按显示长度截断，且不把表情标记拆成半截
+    const next = clipChat(`${text.slice(0, start)}${value}${text.slice(end)}`, maxLength);
     const caret = Math.min(start + value.length, next.length);
     setText(next);
     requestAnimationFrame(() => {
@@ -239,7 +253,9 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           ref={inputRef}
           value={text}
           onChange={(event) => setText(event.target.value)}
-          maxLength={maxLength + 10}
+          // 原始字符上限放给 B 站（表情算 1 个字，但原始字符照样占位），
+          // 真正卡人的是 chatLength 的 20 个字
+          maxLength={CHAT_RAW_MAX}
           placeholder={
             !room
               ? "先订阅一个直播间"
@@ -250,8 +266,13 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           disabled={disabled || !loggedIn}
           aria-label="弹幕输入框"
         />
-        <span className={cn("composer-counter", remaining < 0 && "is-over")}>
-          {text.length}/{maxLength}
+        <span
+          className={cn(
+            "composer-counter",
+            (remaining < 0 || text.length > CHAT_RAW_MAX) && "is-over",
+          )}
+        >
+          {chatLength(text)}/{maxLength}
         </span>
         {loggedIn && room && (
           <button

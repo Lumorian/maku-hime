@@ -63,7 +63,7 @@
 | 分区目录 | `preLive/GetAreaListForLive`（大分区 → 小分区，注意 **id 是字符串**）、`room/v1/Area/getMyChooseArea` |
 | 封面上传 | `POST api.bilibili.com/x/upload/web/image`（multipart：bucket=live、dir=new_room_cover）→ 拿 location 再提交到 UpdatePreLiveInfo |
 | 表情面板 | `GET xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=`；文字在 `emoji` 字段，唯一标识在 `emoticon_unique`（`official_331` 这种） |
-| 发表情 | 同一个 `msg/send`，**只发文本**（`msg` 填表情文字，不带 `dm_type`）：B 站服务端自己把文本识别成表情——「冲鸭」→ `official_332` 大表情，`[滑稽]` → 行内小表情。客户端主动带 `dm_type=1` + `emoticon_unique` 反而会被 `10203 表情发送失败` 一律拒绝（实测：换参数名 / 加 wbi 签名 / 加设备指纹 / 改 multipart 都不行，只有官方客户端那条链路能发） |
+| 发表情 | 同一个 `msg/send`，**发文本 + 带 WBI 签名**（`wts` / `w_rid`，并照网页形状补 `web_location` / `statistics` / `reply_mid` / `jumpfrom`）。签名是关键：不签名时 `code` 仍是 0，但服务端不会展开表情，历史里 `emots=null`，直播间只剩 `[包名_表情名]` 文本；签名后老牌小黄脸（`[滑稽]`/笑哭/吃瓜）与通用表情都会渲染成图。装扮包 / IP 联动包 / `tv_` 系列 / 部分新小黄脸 B 站不展开，由前端本地表情目录兜底渲染。客户端主动带 `dm_type=1` + `emoticon_unique` 依然一律 `10203`（实测：`emoticonOptions` camel/snake、`emoticon_id`、带不带签名都不行） |
 
 消息侧：`DANMU_MSG` 仍是 JSON；**礼物与进房已经迁移到 protobuf**
 （`SEND_GIFT_V2` / `INTERACT_WORD_V2` 的 `data.pb` 是 base64 protobuf）。

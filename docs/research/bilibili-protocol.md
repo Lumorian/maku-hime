@@ -941,24 +941,47 @@ form: bubble, color, fontsize, mode, msg, roomid, csrf, csrf_token, rnd, [dm_typ
 
 #### 7.1.1 表情弹幕：实测结论（2026-11，真实房间 + 真实账号）
 
-对 `msg/send` 做了 20 多次对照实验（`mode=1, color=16777215, fontsize=25` 固定）：
+测试条件：真实房间 1813444381 + 真实登录态，`color=16777215, fontsize=25, mode=1` 固定，
+发完立刻用 `xlive/web-room/v1/dM/gethistory` 核对服务端最终存了什么（`dm_type` / `emoticon` / `emots`）。
 
-| 发法 | 结果 |
-| --- | --- |
-| `msg=冲鸭`（`official_332` 的 `emoji` 文本），**不带** `dm_type` | `code=0`；B 站回推/历史里是 `dm_type=1` + `emoticon_unique=official_332` + 表情图——**服务端自己认出来了** |
-| `msg=[滑稽]`，不带 `dm_type` | `code=0`；历史里 `emots={"[滑稽]": {emoticon_unique: "emoji_219", url, width, height}}`——正文保持 `[滑稽]`，客户端用对照表换成图 |
-| 任意表情 + `dm_type=1`（配 `emoticon_unique` / `emoticon_id` / `upower_[文本]` / `garb_` / `emoji_` / `url+width+height+bulge_display` / `emoticonOptions` 的 JSON 对象、snake 与 camel 两种键名 / 表单或 multipart / 带不带 `wbi` 签名 / 带不带 `buvid3+buvid4` 与 `dm_img_*` 指纹） | **一律 `10203 表情发送失败~`**，只有 `msg` 为空时是 `-400` |
+**关键结论：`msg/send` 必须带 WBI 签名（`wts` + `w_rid`），否则 B 站不会展开正文里的表情。**
+
+| 发法 | 服务端存下来的 | 直播间表现 |
+| --- | --- | --- |
+| `msg=[滑稽]`，**不带** WBI 签名 | `dm_type=0`、`emots=null` | 只剩 `[滑稽]` 四个字（官方网页 / 手机 / 第三方都一样） |
+| `msg=[滑稽]` + WBI 签名 | `dm_type=0`、`emots={"[滑稽]": "emoji_219"}` | **渲染成表情图** |
+| `msg=[笑哭][吃瓜]` + WBI 签名 | `emots` 里两个都在 | 两个都渲染成图 |
+| `msg=[doge_金箍]` / `[tv_坏笑]` / `[牧神记_一剑开皇]` / `[紫罗兰永恒花园_明白]` + WBI 签名 | `emots=null`（B 站不认） | 直播间仍是一串 `[包名_表情名]` 文字；与签名无关，是 B 站白名单问题 |
+| `msg=啊`（`official_331` 的文本），不带签名 | `dm_type=1` + `emoticon=official_331` | 渲染成大表情（通用表情走文本识别） |
+| 任意表情 + `dm_type=1` + `emoticon_unique`（`official_331` / `emoji_219` / `emoticonOptions` 的 camel 与 snake 两种 JSON、带 `emoticon_id`、带不带 WBI 签名） | — | **一律 `10203 表情发送失败~`**；响应里 `mode_info.extra.emoticon_unique` 回显为空，说明服务端根本没接受这个参数 |
+| 空 `msg` | — | `-400` |
 
 结论：
 
-1. **客户端不要自己拼大表情参数**。把表情文本当普通弹幕发，B 站会自己识别（大表情 → `dm_type=1`，小黄脸 → 行内 `emots`）。
-2. 官方客户端那条 `dm_type=1` 链路（`userSendDanmaku` + `wbi:true`，表单是 `FormData`）第三方复现不了，B 站按请求指纹直接拒。
-3. **第三方 IP / 装扮（`/bfs/garb/`）表情包**（紫罗兰永恒花园、拜年纪 2022、热词系列…）只能由官方客户端发成大表情；第三方客户端发文本，B 站不会渲染，直播间里显示成 `[包名_表情名]`。这是 B 站侧的限制，客户端无法绕过。
-4. 历史接口 `xlive/web-room/v1/dM/gethistory` 里能看到服务端最终怎么存的（`dm_type`、`emoticon`、`emots`），是排查这类问题最好用的取证手段。
+1. **发文本 + 带 WBI 签名**是第三方客户端唯一能走通的表情链路。上一版只发文本、
+   没有签名，所以 `[滑稽]` 之类永远不展开——「只发文本就够了」的旧结论是错的。
+2. **B 站自己有一份可展开白名单**：老牌小黄脸（`[滑稽]` / `[笑哭]` / `[吃瓜]`…）和
+   通用表情（`official_*`，文本就是 `emoji` 字段）都认；部分较新的小黄脸（`[doge_金箍]`）、
+   `tv_` 系列、热词 / IP 联动包、装扮（`/bfs/garb/`）包**不认**，这是服务端行为，
+   客户端发什么都改不了。
+3. **不要自己拼 `dm_type=1`**：除了「只有标识、没有文本」这种兜底场景，一律 `10203`，
+   只有官方客户端那条链路能发大表情。
+4. 对第 2 条里「B 站不展开」的表情，本项目的做法是**本地兜底渲染**：前端把表情面板
+   摊平成「文本 → 图」目录（`src/emotes.ts`），弹幕正文里的表情标记查不到
+   `emots` 时就查这个目录，保证面板 / 悬浮窗 / OBS 三个展示面都是图。
+5. 历史接口 `xlive/web-room/v1/dM/gethistory` 里能看到服务端最终怎么存的
+   （`dm_type`、`emoticon`、`emots`），排查这类问题最好用的取证手段。
+
 - 返回：`code`（非 0 即失败）、`data.mode_info.{mode,show_player_type,extra}`、`message` / `msg`（`send.go:21-32`）。
 
 ### 7.2 长度 / 频率
 
+- **实测长度上限（2026-11，真实房间，7 秒一条）**：
+  - 计数口径：一个 `[表情]` 记 1 个字（官方输入框的 `n/20` 就是这个口径），`[滑稽][滑稽][滑稽]` 是 3 个字；
+  - 服务端另按**原始字符**卡一道：含表情时 54 个字符通过、55 个字符起 `1003212 超出限制长度`；
+    `[滑稽]` 占 4 个字符，所以一条最多十三个；
+  - 纯文本 21 个汉字、60 个 ASCII 字符都能发；ASCII 106 个字符被拒 —— 文本的上限比含表情时宽松，
+    但本项目统一按 `max_length`（默认 20 字）+ 原始字符 54 兜底，宁可本地拦住也不让用户白发一条。
 - **UniBarrage 与 blivedm-go 都没有任何长度或频率校验**：`bilibili/` 目录只有 `bilibili.go / fetcher.go / extractor.go / extractor_test.go / gifts/`（`ls` 已确认），`api/send.go` 也没有 `len(msg)` 判断。
 - 因此「多少字、多久一条」在本源码里**没有事实依据** → **【未验证】**。以 B 站返回的错误码为准。
 - 接收侧同理：源码对入站消息**不做任何限流/截断**。

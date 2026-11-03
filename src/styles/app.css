@@ -1371,6 +1371,15 @@
   color: var(--danger);
 }
 
+.emoticon-item.is-text .emoticon-text {
+  font-size: 13px;
+  line-height: 1.1;
+  color: var(--text-1);
+  padding: 0 2px;
+  text-align: center;
+  word-break: break-all;
+}
+
 .emoticon-tip {
   flex: none;
   margin: 0;

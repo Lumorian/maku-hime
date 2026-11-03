@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { Emoticon, EmoticonPackage } from "../types";
-import { cn, safeImageUrl } from "../util";
+import { cn, emoteImageUrl } from "../util";
 
 interface EmoticonPickerProps {
   roomId: number;
@@ -170,34 +170,29 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
           <div className="emoticon-grid">
             {current?.emoticons.map((emoticon, index) => {
               // 表情图片地址来自 B 站接口，远端可控，先过白名单
-              const src = safeImageUrl(emoticon.url);
-              if (!src) return null;
+              const src = emoteImageUrl(emoticon.url);
               const key = `${emoticon.unique_name}-${emoticon.url}`;
               const busy = sending.includes(key);
               const isSticker = Boolean(emoticon.unique_name.trim());
-              // 装扮表情（bfs/garb）B 站只认官方客户端发的大表情，第三方发文本不会被渲染
-              const garbNote = emoticon.url.includes("/bfs/garb/")
-                ? "｜装扮表情，直播间可能只显示成文字"
-                : "";
               return (
                 <button
                   key={`${emoticon.url}-${index}`}
                   type="button"
-                  className={cn("emoticon-item", busy && "is-sending")}
+                  className={cn("emoticon-item", busy && "is-sending", !src && "is-text")}
                   title={
                     isSticker
-                      ? `${emoticon.text || emoticon.unique_name}（点击直接发送）${garbNote}`
-                      : `${emoticon.text}（点击插入输入框）${garbNote}`
+                      ? `${emoticon.text || emoticon.unique_name}（点击直接发送）`
+                      : `${emoticon.text}（点击插入输入框）`
                   }
                   aria-busy={busy}
                   onClick={() => void pick(emoticon)}
                 >
-                  <img
-                    src={src}
-                    alt={emoticon.text}
-                    loading="lazy"
-                    referrerPolicy="no-referrer"
-                  />
+                  {src ? (
+                    <img src={src} alt={emoticon.text} loading="lazy" referrerPolicy="no-referrer" />
+                  ) : (
+                    // 颜文字包这类没有图，直接把文字画出来
+                    <span className="emoticon-text">{emoticon.text}</span>
+                  )}
                 </button>
               );
             })}
@@ -205,6 +200,7 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
 
           <p className="emoticon-tip">
             小黄脸这类表情点一下是插进输入框，可以连着插好几个一起发；大表情点一下直接发送。
+            装扮包 / IP 联动包这类表情 B 站不会在直播间展开成图，幕姬里照常显示。
           </p>
         </>
       )}
