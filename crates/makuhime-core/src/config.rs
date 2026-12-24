@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+/// 配置结构版本。v1 的 `send.max_length` 是「字符数」（默认 20），
+/// v2 起统一为 B 站显示宽度（默认 80）。
+pub const CONFIG_VERSION: u32 = 2;
+
 /// 主题。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -300,6 +304,12 @@ impl Default for TtsConfig {
     }
 }
 
+/// B 站服务端单条弹幕的显示宽度上限（实测 `dm_config.length = 80`）。
+///
+/// 这里的「宽度」不是字符数：ASCII / 半角符号算 1，汉字 / 全角 / emoji 算 2，
+/// `[滑稽]` 这类表情标记按字符逐个累加（`[滑稽]` 占 6）。见 `sender::display_width`。
+pub const SEND_MAX_LENGTH: usize = 80;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SendConfig {
@@ -316,22 +326,49 @@ impl Default for SendConfig {
             color: 16_772_215,
             font_size: 25,
             mode: 1,
-            max_length: 20,
+            max_length: SEND_MAX_LENGTH,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// 配置结构版本；缺失（反序列化为 0）/小于 2 的旧配置会执行一次
+    /// `send.max_length` 迁移。不能给整个结构加 `#[serde(default)]`，否则
+    /// 缺失字段会拿 `AppConfig::default()` 的 `CONFIG_VERSION`，老客户端
+    /// PUT 上来的配置就绕过了迁移。
+    #[serde(default)]
+    pub config_version: u32,
+    #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub ui: UiConfig,
+    #[serde(default)]
     pub overlay: OverlayConfig,
+    #[serde(default)]
     pub danmaku: DanmakuConfig,
+    #[serde(default)]
     pub tts: TtsConfig,
+    #[serde(default)]
     pub send: SendConfig,
     /// 启动时自动订阅的房间号
+    #[serde(default)]
     pub rooms: Vec<u64>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_version: CONFIG_VERSION,
+            server: ServerConfig::default(),
+            ui: UiConfig::default(),
+            overlay: OverlayConfig::default(),
+            danmaku: DanmakuConfig::default(),
+            tts: TtsConfig::default(),
+            send: SendConfig::default(),
+            rooms: Vec::new(),
+        }
+    }
 }
 
 impl AppConfig {
@@ -346,7 +383,19 @@ impl AppConfig {
     pub fn load_from(path: &Path) -> Self {
         match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<AppConfig>(&text) {
-                Ok(config) => config.sanitized(),
+                Ok(config) => {
+                    // 旧版 config.toml / 老前端 PUT 都没有 config_version，
+                    // 反序列化为 0；sanitized() 会执行迁移。
+                    let migrated = config.config_version < CONFIG_VERSION;
+                    let config = config.sanitized();
+                    if migrated {
+                        // 迁移结果写回文件，避免每次启动都重新推断旧默认值。
+                        if let Err(err) = config.save_to(path) {
+                            tracing::warn!(%err, path = %path.display(), "保存迁移后的配置失败");
+                        }
+                    }
+                    config
+                }
                 Err(err) => {
                     tracing::warn!(%err, path = %path.display(), "配置文件解析失败，使用默认配置");
                     AppConfig::default()
@@ -354,6 +403,21 @@ impl AppConfig {
             },
             Err(_) => AppConfig::default(),
         }
+    }
+
+    /// v1 -> v2：旧的 `max_length` 是字符数（默认 20，滑杆上限 20），
+    /// 新的口径是显示宽度（汉字/全角/emoji 算 2）。旧默认值 20 直接放到新默认 80；
+    /// 其他自定义值按 2 倍折算并收拢到服务端上限，尽量保留原来的视觉效果。
+    fn migrate_legacy_send_limit(&mut self) {
+        self.send.max_length = if self.send.max_length == 20 {
+            SEND_MAX_LENGTH
+        } else {
+            self.send
+                .max_length
+                .saturating_mul(2)
+                .clamp(1, SEND_MAX_LENGTH)
+        };
+        self.config_version = CONFIG_VERSION;
     }
 
     pub fn save(&self) -> Result<()> {
@@ -365,21 +429,64 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)?;
-        let tmp = path.with_extension("toml.tmp");
-        {
+        use std::io::Write;
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config");
+        let pid = std::process::id();
+        let mut created: Option<(std::path::PathBuf, std::fs::File)> = None;
+        for attempt in 0..16u32 {
+            let candidate = path.with_file_name(format!(".{file_name}.{pid}.{attempt}.tmp"));
             let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
+            options.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            use std::io::Write;
-            let mut file = options.open(&tmp)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
+            match options.open(&candidate) {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
+        let Some((tmp, mut file)) = created else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "无法创建临时配置文件",
+            )
+            .into());
+        };
+
+        // 任何早退（写盘、sync、rename 失败）都要清掉半截临时文件，
+        // 否则 create_new 会一直跳过残留路径，耗尽尝试次数。
+        struct TempFileGuard {
+            path: Option<std::path::PathBuf>,
+        }
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.path.take() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let mut guard = TempFileGuard {
+            path: Some(tmp.clone()),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)?;
+        guard.path = None;
         // 配置里可能保存了 TTS API Key；旧文件是 0644 时也要收紧
         #[cfg(unix)]
         {
@@ -415,6 +522,12 @@ impl AppConfig {
 
     /// 把明显不合理的值收拢到可用范围，避免前端拿到 NaN / 0 宽高。
     pub fn sanitized(mut self) -> Self {
+        // 老前端提交不带版本号（反序列化为 0）/旧版本配置：先按旧口径迁移一次，
+        // 再标记为当前版本；已带 config_version = 2 的配置不会再被放大。
+        if self.config_version < CONFIG_VERSION {
+            self.migrate_legacy_send_limit();
+        }
+        self.config_version = CONFIG_VERSION;
         self.server.port = if self.server.port == 0 {
             3939
         } else {
@@ -467,8 +580,8 @@ impl AppConfig {
             tracing::warn!(command = ?self.tts.command, "TTS 命令行指向 shell，已忽略");
             self.tts.command.clear();
         }
-        // B 站单条弹幕上限就是 20 字；配得更大只会让发送失败，这里先收拢。
-        self.send.max_length = self.send.max_length.clamp(1, 20);
+        // B 站单条弹幕的显示宽度上限是 80；配得更大只会被 1003212 拒掉，这里先收拢。
+        self.send.max_length = self.send.max_length.clamp(1, SEND_MAX_LENGTH);
         self
     }
 }
@@ -596,6 +709,102 @@ mod tests {
         assert_eq!(config.ui.opacity, 1.0);
         assert_eq!(config.overlay.width, 280);
         assert_eq!(config.danmaku.heartbeat_seconds, 10);
+    }
+
+    #[test]
+    fn send_max_length_defaults_to_80_and_clamps_to_server_limit() {
+        assert_eq!(SendConfig::default().max_length, 80);
+        let mut config = AppConfig::default();
+        config.send.max_length = 999;
+        assert_eq!(config.sanitized().send.max_length, 80);
+        let mut config = AppConfig::default();
+        config.send.max_length = 0;
+        assert_eq!(config.sanitized().send.max_length, 1);
+    }
+
+    #[test]
+    fn migrates_legacy_send_max_length_once() {
+        let dir = std::env::temp_dir().join("makuhime-config-migrate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // 旧默认 20（字符）→ 新默认 80（显示宽度）
+        std::fs::write(&path, "[send]\nmax_length = 20\n").unwrap();
+        let legacy = AppConfig::load_from(&path);
+        assert_eq!(legacy.send.max_length, 80);
+        assert_eq!(legacy.config_version, CONFIG_VERSION);
+
+        // 旧自定义 8 字符 → 16 宽度
+        std::fs::write(&path, "[send]\nmax_length = 8\n").unwrap();
+        assert_eq!(AppConfig::load_from(&path).send.max_length, 16);
+
+        // 新版本里用户主动设置的 20 宽度不能再被迁移放大
+        std::fs::write(&path, "config_version = 2\n[send]\nmax_length = 20\n").unwrap();
+        let newer = AppConfig::load_from(&path);
+        assert_eq!(newer.config_version, CONFIG_VERSION);
+        assert_eq!(newer.send.max_length, 20);
+    }
+
+    #[test]
+    fn missing_version_deserializes_as_legacy_and_migrates() {
+        // 老前端 PUT /api/config 不带 config_version：serde 必须得到 0，
+        // UpdateConfig -> sanitized() 才能把旧默认 20 迁成 80。
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "send": { "max_length": 20 }
+        }))
+        .unwrap();
+        assert_eq!(config.config_version, 0);
+        let config = config.sanitized();
+        assert_eq!(config.config_version, CONFIG_VERSION);
+        assert_eq!(config.send.max_length, 80);
+
+        // 已带版本号的请求保持用户明确设置的 20 字宽。
+        let config: AppConfig = serde_json::from_value(serde_json::json!({
+            "config_version": 2,
+            "send": { "max_length": 20 }
+        }))
+        .unwrap();
+        assert_eq!(config.sanitized().send.max_length, 20);
+    }
+
+    #[test]
+    fn repeated_saves_leave_no_temp_files_and_keep_mode() {
+        let dir = std::env::temp_dir().join("makuhime-config-repeat-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for max_length in [10, 20, 80] {
+            let mut config = AppConfig::default();
+            config.send.max_length = max_length;
+            config.save_to(&path).unwrap();
+            assert_eq!(AppConfig::load_from(&path).send.max_length, max_length);
+        }
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.toml"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn migrates_and_persists_legacy_file() {
+        let dir = std::env::temp_dir().join("makuhime-config-migrate-persist");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "[send]\nmax_length = 20\n").unwrap();
+        let loaded = AppConfig::load_from(&path);
+        assert_eq!(loaded.send.max_length, 80);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains(&format!("config_version = {CONFIG_VERSION}")));
+        assert!(saved.contains("max_length = 80"));
     }
 
     #[test]

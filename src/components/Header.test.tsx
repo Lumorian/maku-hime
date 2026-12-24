@@ -34,25 +34,32 @@ function room(patch: Partial<RoomState> = {}): RoomState {
 
 const snapshot = {
   login: { logged_in: true, uid: 123, uname: "主播", face: "" },
-  config: { send: { max_length: 20 } },
+  config: { send: { max_length: 80 } },
 } as unknown as Snapshot;
 
 describe("Composer", () => {
-  it("超过单条 20 字时不再禁用，而是提示会自动分批", () => {
+  it("超过单条显示宽度时不再禁用，而是提示会自动分批", () => {
     render(<Composer room={room()} snapshot={snapshot} onLogin={() => {}} />);
     const input = screen.getByLabelText("弹幕输入框") as HTMLInputElement;
 
     fireEvent.change(input, { target: { value: "啊".repeat(22) } });
 
-    // 22 字仍然可以发：服务端会按 20 + 2 拆成两条
+    // 22 个汉字宽度 44，仍可一条发出
     expect(input).toBeEnabled();
-    expect(screen.getByText("22 字 · 2 条")).not.toHaveClass("is-over");
+    expect(screen.getByText("44/80")).not.toHaveClass("is-over");
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
 
-    fireEvent.change(input, { target: { value: "啊".repeat(19) } });
+    fireEvent.change(input, { target: { value: "啊".repeat(41) } });
 
-    expect(input).toHaveValue("啊".repeat(19));
-    expect(screen.getByText("19/20")).not.toHaveClass("is-over");
+    // 41 个汉字宽度 82，拆成 40 + 1 两条
+    expect(input).toBeEnabled();
+    expect(screen.getByText("82 字宽 · 2 条")).not.toHaveClass("is-over");
+    expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
+
+    fireEvent.change(input, { target: { value: "啊".repeat(20) } });
+
+    expect(input).toHaveValue("啊".repeat(20));
+    expect(screen.getByText("40/80")).not.toHaveClass("is-over");
     expect(screen.getByRole("button", { name: "发送" })).toBeEnabled();
   });
 
@@ -60,10 +67,39 @@ describe("Composer", () => {
     render(<Composer room={room()} snapshot={snapshot} onLogin={() => {}} />);
     const input = screen.getByLabelText("弹幕输入框") as HTMLInputElement;
 
-    fireEvent.change(input, { target: { value: "啊".repeat(2001) } });
+    fireEvent.change(input, { target: { value: "啊".repeat(1001) } });
 
     expect(input).toBeEnabled();
     expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
-    expect(input.title).toContain("一次最多发送 2000 个字");
+    expect(input.title).toContain("一次最多发送 2000 字宽");
+  });
+
+  it("单条上限放不下 emoji 时本地拦截并提示调整上限", () => {
+    const tiny = {
+      ...snapshot,
+      config: { send: { max_length: 1 } },
+    } as unknown as Snapshot;
+    render(<Composer room={room()} snapshot={tiny} onLogin={() => {}} />);
+    const input = screen.getByLabelText("弹幕输入框") as HTMLInputElement;
+
+    fireEvent.change(input, { target: { value: "😀" } });
+
+    expect(input).toBeEnabled();
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(input.title).toContain("单条上限 1 字宽放不下");
+  });
+
+  it("拆出超过 64 条时本地拦截", () => {
+    const tiny = {
+      ...snapshot,
+      config: { send: { max_length: 2 } },
+    } as unknown as Snapshot;
+    render(<Composer room={room()} snapshot={tiny} onLogin={() => {}} />);
+    const input = screen.getByLabelText("弹幕输入框") as HTMLInputElement;
+
+    fireEvent.change(input, { target: { value: "a".repeat(130) } });
+
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+    expect(input.title).toContain("一次最多拆成 64 条");
   });
 });

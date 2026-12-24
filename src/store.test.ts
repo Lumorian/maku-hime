@@ -32,6 +32,7 @@ function snapshot(maxRows = 50): Snapshot {
     rooms: [],
     login: { logged_in: false, uid: 0, uname: "", face: "" },
     config: {
+      config_version: 2,
       server: { host: "127.0.0.1", port: 3939, open_browser: false },
       ui: {
         theme: "dark",
@@ -88,7 +89,7 @@ function snapshot(maxRows = 50): Snapshot {
         max_chars: 60,
         max_queue: 32,
       },
-      send: { color: 16777215, font_size: 25, mode: 1, max_length: 20 },
+      send: { color: 16777215, font_size: 25, mode: 1, max_length: 80 },
       rooms: [],
     },
     tts_backend: "off",
@@ -120,9 +121,9 @@ describe("store", () => {
   it("不同事件按到达顺序追加", () => {
     useStore.getState().pushEvent(chatEvent("a", "一"));
     useStore.getState().pushEvent(chatEvent("b", "二"));
-    const texts = useStore.getState().events[1].map((event) =>
-      event.type === "chat" ? event.text : "",
-    );
+    const texts = useStore
+      .getState()
+      .events[1].map((event) => (event.type === "chat" ? event.text : ""));
     expect(texts).toEqual(["一", "二"]);
   });
 

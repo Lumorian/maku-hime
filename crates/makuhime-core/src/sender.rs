@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::now_millis;
-use crate::config::{SendConfig, config_dir};
+use crate::config::{SEND_MAX_LENGTH, SendConfig, config_dir};
 use crate::error::{Error, Result};
 use crate::http::HttpClient;
 
@@ -115,16 +115,6 @@ fn cookie_value(cookie: &str, name: &str) -> Option<String> {
     })
 }
 
-/// B 站服务端单条弹幕的**原始字符**上限。
-///
-/// 实测（真实房间 1813444381，每 7 秒一条）：
-/// - 13 个 `[滑稽]`（52 字符）+ 2 个字 = 54 字符：通过；
-/// - 13 个 `[滑稽]` + 3 个字 = 55 字符、14 个表情（56 字符）：`1003212 超出限制长度`。
-///
-/// 也就是表情在显示上算 1 个字，但**原始字符照样占位**：一条消息能塞几个表情
-/// 是被这个上限卡住的（`[滑稽]` 占 4 个字符，所以一条最多十三个）。
-pub const CHAT_RAW_MAX: usize = 54;
-
 /// 表情标记最多这么长（B 站的表情名都远小于这个数）。
 const EMOTE_TOKEN_MAX_CHARS: usize = 30;
 
@@ -145,39 +135,189 @@ fn emote_token_len(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// 弹幕的「显示长度」：`[表情]` 记 1 个字，其他字符各记 1 个字。
+/// Unicode 16 的 East Asian Width 为 W/F 的码点区间。
 ///
-/// 这就是官方输入框 `n/20` 的口径：`[滑稽][滑稽][滑稽]` 是 3 个字，不是 18 个。
-/// 旧实现按原始字符数算，导致插几个表情就顶满 20 字上限。
-pub fn display_len(text: &str) -> usize {
-    let chars: Vec<char> = text.chars().collect();
-    let mut count = 0;
-    let mut index = 0;
-    while index < chars.len() {
-        match emote_token_len(&chars, index) {
-            Some(len) => {
-                count += 1;
-                index += len;
-            }
-            None => {
-                count += 1;
-                index += 1;
-            }
+/// 服务端按显示宽度算弹幕长度：ASCII 与半角符号 1，汉字 / 全角字符 / emoji 2。
+/// `[滑稽]` 这类表情标记不是整体算 1，而是逐个字符累加：`[`1 + 滑2 + 稽2 + `]`1 = 6。
+/// 这里直接按 Unicode 表判断，避免把某个汉字或 emoji 误当成 1 而多发导致被服务端拒绝。
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x231A, 0x231B),
+    (0x2329, 0x232A),
+    (0x23E9, 0x23EC),
+    (0x23F0, 0x23F0),
+    (0x23F3, 0x23F3),
+    (0x25FD, 0x25FE),
+    (0x2614, 0x2615),
+    (0x2630, 0x2637),
+    (0x2648, 0x2653),
+    (0x267F, 0x267F),
+    (0x268A, 0x268F),
+    (0x2693, 0x2693),
+    (0x26A1, 0x26A1),
+    (0x26AA, 0x26AB),
+    (0x26BD, 0x26BE),
+    (0x26C4, 0x26C5),
+    (0x26CE, 0x26CE),
+    (0x26D4, 0x26D4),
+    (0x26EA, 0x26EA),
+    (0x26F2, 0x26F3),
+    (0x26F5, 0x26F5),
+    (0x26FA, 0x26FA),
+    (0x26FD, 0x26FD),
+    (0x2705, 0x2705),
+    (0x270A, 0x270B),
+    (0x2728, 0x2728),
+    (0x274C, 0x274C),
+    (0x274E, 0x274E),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2795, 0x2797),
+    (0x27B0, 0x27B0),
+    (0x27BF, 0x27BF),
+    (0x2B1B, 0x2B1C),
+    (0x2B50, 0x2B50),
+    (0x2B55, 0x2B55),
+    (0x2E80, 0x2E99),
+    (0x2E9B, 0x2EF3),
+    (0x2F00, 0x2FD5),
+    (0x2FF0, 0x303E),
+    (0x3041, 0x3096),
+    (0x3099, 0x30FF),
+    (0x3105, 0x312F),
+    (0x3131, 0x318E),
+    (0x3190, 0x31E5),
+    (0x31EF, 0x321E),
+    (0x3220, 0x3247),
+    (0x3250, 0xA48C),
+    (0xA490, 0xA4C6),
+    (0xA960, 0xA97C),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE10, 0xFE19),
+    (0xFE30, 0xFE52),
+    (0xFE54, 0xFE66),
+    (0xFE68, 0xFE6B),
+    (0xFF01, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x16FE0, 0x16FE4),
+    (0x16FF0, 0x16FF1),
+    (0x17000, 0x187F7),
+    (0x18800, 0x18CD5),
+    (0x18CFF, 0x18D08),
+    (0x1AFF0, 0x1AFF3),
+    (0x1AFF5, 0x1AFFB),
+    (0x1AFFD, 0x1AFFE),
+    (0x1B000, 0x1B122),
+    (0x1B132, 0x1B132),
+    (0x1B150, 0x1B152),
+    (0x1B155, 0x1B155),
+    (0x1B164, 0x1B167),
+    (0x1B170, 0x1B2FB),
+    (0x1D300, 0x1D356),
+    (0x1D360, 0x1D376),
+    (0x1F004, 0x1F004),
+    (0x1F0CF, 0x1F0CF),
+    (0x1F18E, 0x1F18E),
+    (0x1F191, 0x1F19A),
+    (0x1F200, 0x1F202),
+    (0x1F210, 0x1F23B),
+    (0x1F240, 0x1F248),
+    (0x1F250, 0x1F251),
+    (0x1F260, 0x1F265),
+    (0x1F300, 0x1F320),
+    (0x1F32D, 0x1F335),
+    (0x1F337, 0x1F37C),
+    (0x1F37E, 0x1F393),
+    (0x1F3A0, 0x1F3CA),
+    (0x1F3CF, 0x1F3D3),
+    (0x1F3E0, 0x1F3F0),
+    (0x1F3F4, 0x1F3F4),
+    (0x1F3F8, 0x1F43E),
+    (0x1F440, 0x1F440),
+    (0x1F442, 0x1F4FC),
+    (0x1F4FF, 0x1F53D),
+    (0x1F54B, 0x1F54E),
+    (0x1F550, 0x1F567),
+    (0x1F57A, 0x1F57A),
+    (0x1F595, 0x1F596),
+    (0x1F5A4, 0x1F5A4),
+    (0x1F5FB, 0x1F64F),
+    (0x1F680, 0x1F6C5),
+    (0x1F6CC, 0x1F6CC),
+    (0x1F6D0, 0x1F6D2),
+    (0x1F6D5, 0x1F6D7),
+    (0x1F6DC, 0x1F6DF),
+    (0x1F6EB, 0x1F6EC),
+    (0x1F6F4, 0x1F6FC),
+    (0x1F7E0, 0x1F7EB),
+    (0x1F7F0, 0x1F7F0),
+    (0x1F90C, 0x1F93A),
+    (0x1F93C, 0x1F945),
+    (0x1F947, 0x1F9FF),
+    (0x1FA70, 0x1FA7C),
+    (0x1FA80, 0x1FA89),
+    (0x1FA8F, 0x1FAC6),
+    (0x1FACE, 0x1FADC),
+    (0x1FADF, 0x1FAE9),
+    (0x1FAF0, 0x1FAF8),
+    (0x20000, 0x2FFFD),
+    (0x30000, 0x3FFFD),
+];
+
+/// 单个 Unicode 字符在弹幕长度里的权重（1 或 2）。
+pub fn char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    let mut low = 0usize;
+    let mut high = WIDE_RANGES.len();
+    while low < high {
+        let mid = (low + high) / 2;
+        let (start, end) = WIDE_RANGES[mid];
+        if cp < start {
+            high = mid;
+        } else if cp > end {
+            low = mid + 1;
+        } else {
+            return 2;
         }
     }
-    count
+    1
+}
+
+/// 弹幕的显示宽度：B 站服务端实际使用的长度口径。
+///
+/// 实测（真实账号在非房主的在播房间 `1718159119`，`dm_config.length = 80`）：
+/// - 40 个汉字（宽度 80）通过，41 个汉字（宽度 82）返回 `1003212 超出限制长度`；
+/// - 80 个 ASCII（宽度 80）通过，81 个失败；
+/// - 40 个全角字符 / emoji（宽度 80）通过，41 个失败；
+/// - 13 个 `[滑稽]`（宽度 78）+ 2 个 ASCII = 80 通过；再加 1 个 ASCII = 81 失败。
+pub fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// 超过 `cap` 就提前停止的显示宽度扫描，避免为超长输入把整段字符都算完。
+fn display_width_capped(text: &str, cap: usize) -> usize {
+    let mut width = 0usize;
+    for ch in text.chars() {
+        width = width.saturating_add(char_width(ch));
+        if width > cap {
+            break;
+        }
+    }
+    width
 }
 
 /// 一次输入最多拆成这么多条弹幕（防止把一整本书粘进来刷屏）。
+/// 这里按显示宽度计，与前端 `CHAT_TOTAL_MAX` 保持一致。
 pub const CHAT_TOTAL_MAX: usize = 2000;
 
-/// 整段输入的原始字符上限。表情标记本身也占字符，长表情一多时
-/// 显示长度还没到上限，原始字符就会先撑爆请求体。
-pub const CHAT_TOTAL_RAW_MAX: usize = 8000;
+/// 一次最多拆成多少条弹幕；配合单次总宽度 2000，防止极小单条上限时
+/// 一次请求塞入上千个后台任务。
+pub const CHAT_MAX_CHUNKS: usize = 64;
 
-/// 整段输入的本地校验（按「显示长度」算，表情算 1 个字）。
+/// 整段输入的本地校验（按显示宽度算）。
 ///
-/// 单条弹幕仍然受 [validate] 的 `max_length` 与 [CHAT_RAW_MAX] 约束；
+/// 单条弹幕仍然受 [validate] 的 `max_length` 约束；
 /// 这个函数只负责「整段输入是不是一个正常人可以一次贴进来的量」。
 pub fn validate_total(text: &str) -> Result<()> {
     let trimmed = text.trim();
@@ -187,21 +327,12 @@ pub fn validate_total(text: &str) -> Result<()> {
             message: "弹幕内容不能为空".into(),
         });
     }
-    let units = display_len(trimmed);
-    if units > CHAT_TOTAL_MAX {
+    let width = display_width_capped(trimmed, CHAT_TOTAL_MAX);
+    if width > CHAT_TOTAL_MAX {
         return Err(Error::Send {
             code: -2,
             message: format!(
-                "一次最多发送 {CHAT_TOTAL_MAX} 个字（会自动拆成多条），当前 {units} 个字"
-            ),
-        });
-    }
-    let raw = trimmed.chars().count();
-    if raw > CHAT_TOTAL_RAW_MAX {
-        return Err(Error::Send {
-            code: -2,
-            message: format!(
-                "一次最多发送 {CHAT_TOTAL_RAW_MAX} 个字符（表情本身也占字符），当前 {raw} 个"
+                "一次最多发送 {CHAT_TOTAL_MAX} 字宽（汉字/全角/emoji 算 2，ASCII 算 1），当前超过 {CHAT_TOTAL_MAX} 字宽"
             ),
         });
     }
@@ -210,40 +341,62 @@ pub fn validate_total(text: &str) -> Result<()> {
 
 /// 把长文本拆成 B 站能接受的多条弹幕。
 ///
-/// 每个分片同时满足两个上限：显示长度 `max_units`（`[表情]` 算 1 个字）
-/// 与原始字符 [CHAT_RAW_MAX]。切分时不会把 `[表情]` 标记拆成半截。
+/// 每个分片按显示宽度 `max_units` 切分（并收拢到服务端硬上限 [SEND_MAX_LENGTH]），
+/// 不会把 `[表情]` 标记拆成半截。单个表情标记自身就超过上限时不会拆开它，
+/// 后续 [validate] 会明确报错，而不是发出半截标记。
 pub fn split_batches(text: &str, max_units: usize) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let max_units = max_units.max(1);
+    let limit = max_units.clamp(1, SEND_MAX_LENGTH);
     let chars: Vec<char> = trimmed.chars().collect();
     let mut batches = Vec::new();
     let mut current = String::new();
-    let mut units = 0;
-    let mut raw = 0;
+    let mut width = 0;
     let mut index = 0;
     while index < chars.len() {
         let token_len = emote_token_len(&chars, index).unwrap_or(1);
-        // 表情算 1 个字；普通字符与表情标记都按原始字符数占位
-        let token_units = 1;
-        if !current.is_empty()
-            && (units + token_units > max_units || raw + token_len > CHAT_RAW_MAX)
-        {
-            batches.push(std::mem::take(&mut current));
-            units = 0;
-            raw = 0;
+        let token_width: usize = chars[index..index + token_len]
+            .iter()
+            .map(|ch| char_width(*ch))
+            .sum();
+        if !current.is_empty() && width + token_width > limit {
+            // 连续的空白可能在两个分片边界之间单独攒成一片；整片 trim 后为空
+            // 会被服务端判成「弹幕内容不能为空」，这里直接丢掉。
+            if current.trim().is_empty() {
+                current.clear();
+            } else {
+                batches.push(std::mem::take(&mut current));
+            }
+            width = 0;
         }
         current.extend(chars[index..index + token_len].iter());
-        units += token_units;
-        raw += token_len;
+        width += token_width;
         index += token_len;
     }
-    if !current.is_empty() {
+    if !current.is_empty() && !current.trim().is_empty() {
         batches.push(current);
     }
     batches
+}
+
+/// 发送前校验所有分片：任何一片超限（例如单条上限调到 1、内容里却有宽度 2 的
+/// emoji / `[滑稽]`）都在发出第一条之前拒绝，避免「发出去一半才报错」。
+pub fn validate_batches(chunks: &[String], config: &SendConfig) -> Result<()> {
+    if chunks.len() > CHAT_MAX_CHUNKS {
+        return Err(Error::Send {
+            code: -2,
+            message: format!(
+                "一次最多拆成 {CHAT_MAX_CHUNKS} 条发送，当前需要 {} 条；请减少内容或调大单条上限",
+                chunks.len()
+            ),
+        });
+    }
+    for chunk in chunks {
+        validate(chunk, config)?;
+    }
+    Ok(())
 }
 
 /// 发送前能本地发现的错误就不打网络请求。
@@ -255,31 +408,51 @@ pub fn validate(text: &str, config: &SendConfig) -> Result<()> {
             message: "弹幕内容不能为空".into(),
         });
     }
-    let length = display_len(trimmed);
-    if length > config.max_length {
+    let limit = config.max_length.clamp(1, SEND_MAX_LENGTH);
+    let width = display_width_capped(trimmed, limit);
+    if width > limit {
         return Err(Error::Send {
             code: -2,
             message: format!(
-                "弹幕最多 {} 个字（表情算 1 个字），当前 {} 个字",
-                config.max_length, length
-            ),
-        });
-    }
-    // 表情虽然只算 1 个字，原始字符照样占位：B 站按字符数也有硬上限
-    let raw = trimmed.chars().count();
-    if raw > CHAT_RAW_MAX {
-        return Err(Error::Send {
-            code: -2,
-            message: format!(
-                "一条弹幕最多 {CHAT_RAW_MAX} 个字符（表情本身也占字符），当前 {raw} 个；少放几个表情试试"
+                "弹幕最多 {limit} 字宽（ASCII 算 1，汉字/全角/emoji 算 2，[表情] 按字符累加），当前超过 {limit} 字宽"
             ),
         });
     }
     Ok(())
 }
 
-/// 表情文本的硬上限（表情名本身远小于这个数，这里跟 B 站的原始字符上限对齐）。
-const EMOTE_TEXT_MAX_CHARS: usize = CHAT_RAW_MAX;
+/// 表情标识的最大字符数（`emoticon_unique` 只用于无文本兜底和本地限流 key）。
+pub const EMOTICON_UNIQUE_MAX_CHARS: usize = 128;
+
+/// 表情图片 URL 的最大字符数（只用于本地回显，不发给 B 站）。
+pub const EMOTICON_URL_MAX_CHARS: usize = 2048;
+
+/// 表情请求的公共本地校验，发送前和 HTTP 层各调用一次。
+/// 表情文本也是弹幕，必须服从当前配置的单条 `max_length`（不会超过服务端 80 字宽）。
+pub fn validate_emoticon(unique: &str, text: &str, max_length: usize) -> Result<()> {
+    let text = text.trim();
+    let unique = unique.trim();
+    if text.is_empty() && unique.is_empty() {
+        return Err(Error::Send {
+            code: -1,
+            message: "这个表情没有可发送的内容".into(),
+        });
+    }
+    let limit = max_length.clamp(1, SEND_MAX_LENGTH);
+    if display_width_capped(text, limit) > limit {
+        return Err(Error::Send {
+            code: -1,
+            message: format!("表情文本过长（最多 {limit} 字宽）"),
+        });
+    }
+    if unique.chars().count() > EMOTICON_UNIQUE_MAX_CHARS {
+        return Err(Error::Send {
+            code: -2,
+            message: format!("表情标识过长（最多 {EMOTICON_UNIQUE_MAX_CHARS} 个字符）"),
+        });
+    }
+    Ok(())
+}
 
 /// 弹幕发送接口（唯一的发送入口，表情也走这里）。
 const SEND_URL: &str = "https://api.live.bilibili.com/msg/send";
@@ -366,20 +539,9 @@ pub async fn send_emoticon(
 ) -> Result<()> {
     let text = text.trim();
     let unique = unique.trim();
-    if text.is_empty() && unique.is_empty() {
-        return Err(Error::Send {
-            code: -1,
-            message: "这个表情没有可发送的内容".into(),
-        });
-    }
-    // 表情文本来自 B 站面板（形如 `[紫罗兰永恒花园_明白]`），长度不受 20 字限制；
-    // 但仍然给个上限，别让畸形请求把整条表单撑大。
-    if text.chars().count() > EMOTE_TEXT_MAX_CHARS {
-        return Err(Error::Send {
-            code: -1,
-            message: format!("表情文本过长（最多 {EMOTE_TEXT_MAX_CHARS} 个字符）"),
-        });
-    }
+    // 表情文本来自 B 站面板（形如 `[紫罗兰永恒花园_明白]`），走服务端同一条显示宽度限制；
+    // 仍然给个上限，别让畸形请求把整条表单撑大。
+    validate_emoticon(unique, text, config.max_length)?;
     if !credentials.is_valid() {
         return Err(Error::NotLoggedIn);
     }
@@ -432,13 +594,12 @@ pub fn explain(code: i64, raw: &str) -> String {
         -111 => "csrf 校验失败，请重新登录",
         -400 => "请求参数有问题，请检查房间号",
         -403 => "被 B 站风控拦截，稍后再试",
-        10030 => "弹幕包含敏感词或已被拦截",
-        10031 => "发送太频繁，请稍后再试",
-        10032 => "弹幕长度超出限制",
+        10030 => "发送太频繁（同一秒只能发 1 条），请稍后再试",
+        10031 => "相同内容发送太频繁，请等待约 5 秒后再试",
+        10032 | 1003212 => "弹幕超出长度限制（最多 80 字宽）",
         10024 => "你已被禁言",
         10203 => "B 站只接受官方客户端发送这类大表情（表情发送失败）",
         10026 => "账号存在风险，暂时不能发送",
-        1003212 => "内容与上一条过于相似",
         _ => return format!("{raw}（code={code}）"),
     };
     known.to_string()
@@ -474,23 +635,50 @@ mod tests {
     }
 
     #[test]
-    fn validates_length_and_emptiness() {
-        let config = SendConfig::default();
-        assert!(validate("你好", &config).is_ok());
-        assert!(validate("   ", &config).is_err());
-        assert!(validate(&"字".repeat(21), &config).is_err());
-        assert!(validate(&"字".repeat(20), &config).is_ok());
+    fn counts_display_width_like_the_server() {
+        assert_eq!(display_width("abc"), 3);
+        assert_eq!(display_width("你好"), 4);
+        assert_eq!(display_width("😀"), 2);
+        // 表情标记不是整体算 1，而是按字符累加：[ 1 + 滑 2 + 稽 2 + ] 1 = 6
+        assert_eq!(display_width("[滑稽]"), 6);
+        assert_eq!(display_width("[abc]"), 5);
+        assert_eq!(display_width(&"😀".repeat(40)), 80);
+        assert_eq!(display_width(&"Ａ".repeat(40)), 80);
     }
 
     #[test]
-    fn splits_long_text_into_display_sized_batches() {
-        let text = "字".repeat(45);
-        let batches = split_batches(&text, 20);
+    fn validates_width_and_emptiness() {
+        let config = SendConfig::default();
+        assert!(validate("你好", &config).is_ok());
+        assert!(validate("   ", &config).is_err());
+        assert!(validate(&"a".repeat(80), &config).is_ok());
+        assert!(validate(&"a".repeat(81), &config).is_err());
+        assert!(validate(&"字".repeat(40), &config).is_ok());
+        assert!(validate(&"字".repeat(41), &config).is_err());
+        assert!(validate(&format!("{}aa", "字".repeat(39)), &config).is_ok());
+        assert!(validate(&format!("{}aaa", "字".repeat(39)), &config).is_err());
+        // 13 个 [滑稽] 宽 78，再加 2 个 ASCII 正好 80；多 1 个就超
+        let thirteen = format!("{}aa", "[滑稽]".repeat(13));
+        assert!(validate(&thirteen, &config).is_ok());
+        assert!(validate(&format!("{}aaa", "[滑稽]".repeat(13)), &config).is_err());
+    }
+
+    #[test]
+    fn splits_long_text_by_display_width() {
+        let batches = split_batches(&"a".repeat(161), SEND_MAX_LENGTH);
         assert_eq!(batches.len(), 3);
-        assert_eq!(batches[0].chars().count(), 20);
-        assert_eq!(batches[1].chars().count(), 20);
-        assert_eq!(batches[2].chars().count(), 5);
-        assert_eq!(batches.concat(), text);
+        assert_eq!(batches[0].chars().count(), 80);
+        assert_eq!(batches[1].chars().count(), 80);
+        assert_eq!(batches[2].chars().count(), 1);
+        assert_eq!(batches.concat(), "a".repeat(161));
+
+        // 45 个汉字宽 90 → 40 + 5
+        let han = "字".repeat(45);
+        let batches = split_batches(&han, SEND_MAX_LENGTH);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].chars().count(), 40);
+        assert_eq!(batches[1].chars().count(), 5);
+        assert_eq!(batches.concat(), han);
     }
 
     #[test]
@@ -500,42 +688,35 @@ mod tests {
     }
 
     #[test]
-    fn splits_emote_chains_without_breaking_tokens_or_raw_limit() {
-        // 14 个 [滑稽]：显示长度只有 14，但原始 56 个字符超过 B 站 54 的上限，
-        // 必须拆成两批，且不能把任何一个表情标记拆成半截。
+    fn splits_emote_chains_without_breaking_tokens() {
+        // 14 个 [滑稽] 宽 84，按 80 拆成 13 个 + 1 个，且不能拆开表情标记
         let text = "[滑稽]".repeat(14);
-        let batches = split_batches(&text, 20);
-        assert!(batches.len() >= 2, "超过原始字符上限时应分批");
+        let batches = split_batches(&text, SEND_MAX_LENGTH);
+        assert_eq!(batches.len(), 2);
         assert_eq!(batches.concat(), text);
         for batch in &batches {
-            assert!(display_len(batch) <= 20);
-            assert!(batch.chars().count() <= CHAT_RAW_MAX);
-            // 不能把 [滑稽] 拆成半截：方括号必须成对出现
+            assert!(display_width(batch) <= SEND_MAX_LENGTH);
             assert_eq!(batch.matches('[').count(), batch.matches(']').count());
         }
-        assert_eq!(
-            batches
-                .iter()
-                .map(|batch| display_len(batch))
-                .sum::<usize>(),
-            14
-        );
+        assert_eq!(batches[0].matches("[滑稽]").count(), 13);
+        assert_eq!(batches[1].matches("[滑稽]").count(), 1);
     }
 
     #[test]
-    fn splits_mixed_text_by_both_limits() {
+    fn splits_mixed_text_by_display_width() {
         let text = format!("开头{}", "[doge]".repeat(20));
-        let batches = split_batches(&text, 20);
+        let batches = split_batches(&text, SEND_MAX_LENGTH);
         assert_eq!(batches.concat(), text);
         for batch in &batches {
-            assert!(display_len(batch) <= 20);
-            assert!(batch.chars().count() <= CHAT_RAW_MAX);
+            assert!(display_width(batch) <= SEND_MAX_LENGTH);
+            assert_eq!(batch.matches('[').count(), batch.matches(']').count());
         }
+        assert_eq!(batches.len(), 2);
     }
 
     #[test]
     fn rejects_absurdly_long_total_input() {
-        let err = validate_total(&"字".repeat(CHAT_TOTAL_MAX + 1)).unwrap_err();
+        let err = validate_total(&"a".repeat(CHAT_TOTAL_MAX + 1)).unwrap_err();
         match err {
             Error::Send { code, message } => {
                 assert_eq!(code, -2);
@@ -543,44 +724,84 @@ mod tests {
             }
             other => panic!("错误类型不对: {other:?}"),
         }
-        assert!(validate_total(&"字".repeat(CHAT_TOTAL_MAX)).is_ok());
+        assert!(validate_total(&"a".repeat(CHAT_TOTAL_MAX)).is_ok());
+        // 显示宽度把汉字算 2：1001 个汉字已经超过 2000 字宽
+        assert!(validate_total(&"字".repeat(CHAT_TOTAL_MAX / 2)).is_ok());
+        assert!(validate_total(&"字".repeat(CHAT_TOTAL_MAX / 2 + 1)).is_err());
     }
 
     #[test]
-    fn counts_emote_tokens_as_one_char() {
-        // 官方口径：一个 [表情] 算 1 个字，所以 20 个表情正好顶满 20 字
-        assert_eq!(display_len("[滑稽]"), 1);
-        assert_eq!(display_len("[滑稽][滑稽][滑稽]"), 3);
-        assert_eq!(display_len("好[滑稽]耶"), 3);
-        // 不是表情标记的方括号按普通字符算：[ 和 a 各算 1，后面的 [b] 仍是表情
-        assert_eq!(display_len("[未闭合"), 4);
-        assert_eq!(display_len("[]"), 2);
-        assert_eq!(display_len("[a[b]"), 3);
-    }
-
-    #[test]
-    fn rejects_emote_chains_only_at_the_bilibili_raw_limit() {
-        let config = SendConfig::default();
-        // 13 个表情 = 13 个字（远小于 20），原始 65 个字符也还在 B 站上限内
-        assert!(validate(&"[滑稽]".repeat(13), &config).is_ok());
-        // 14 个表情：显示长度只有 14 个字，但原始 70 个字符超过 B 站上限
-        let err = validate(&"[滑稽]".repeat(14), &config).unwrap_err();
+    fn rejects_batches_with_oversize_token_before_sending() {
+        let config = SendConfig {
+            max_length: 1,
+            ..Default::default()
+        };
+        let batches = split_batches("a😀", config.max_length);
+        assert_eq!(batches, vec!["a", "😀"]);
+        let err = validate_batches(&batches, &config).unwrap_err();
         match err {
-            Error::Send { code, message } => {
-                assert_eq!(code, -2);
-                assert!(
-                    message.contains(&CHAT_RAW_MAX.to_string()),
-                    "错误里要写清字符上限"
-                );
-            }
+            Error::Send { message, .. } => assert!(message.contains("最多 1 字宽")),
+            other => panic!("错误类型不对: {other:?}"),
+        }
+        let config = SendConfig {
+            max_length: 2,
+            ..Default::default()
+        };
+        let batches = split_batches("ab[滑稽]", config.max_length);
+        assert_eq!(batches, vec!["ab", "[滑稽]"]);
+        assert!(validate_batches(&batches, &config).is_err());
+    }
+
+    #[test]
+    fn rejects_too_many_batches() {
+        let config = SendConfig {
+            max_length: 1,
+            ..Default::default()
+        };
+        let batches = split_batches(&"a".repeat(CHAT_MAX_CHUNKS + 1), 1);
+        assert_eq!(batches.len(), CHAT_MAX_CHUNKS + 1);
+        let err = validate_batches(&batches, &config).unwrap_err();
+        match err {
+            Error::Send { message, .. } => assert!(message.contains("最多拆成")),
             other => panic!("错误类型不对: {other:?}"),
         }
     }
 
     #[test]
+    fn validates_emoticon_inputs() {
+        assert!(validate_emoticon("emoji_1", "[滑稽]", SEND_MAX_LENGTH).is_ok());
+        assert!(validate_emoticon("", "", SEND_MAX_LENGTH).is_err());
+        assert!(
+            validate_emoticon(
+                &"x".repeat(EMOTICON_UNIQUE_MAX_CHARS + 1),
+                "",
+                SEND_MAX_LENGTH
+            )
+            .is_err()
+        );
+        assert!(validate_emoticon("emoji_1", &"a".repeat(81), SEND_MAX_LENGTH).is_err());
+        // 当前配置的单条上限比 80 更小时，表情文本同样要服从。
+        assert!(validate_emoticon("emoji_1", &"a".repeat(21), 20).is_err());
+        assert!(validate_emoticon("emoji_1", &"a".repeat(20), 20).is_ok());
+    }
+
+    #[test]
+    fn split_batches_never_emits_whitespace_only_chunks() {
+        let text = format!("a{}b", " ".repeat(160));
+        let batches = split_batches(&text, 80);
+        assert!(!batches.is_empty());
+        assert!(batches.iter().all(|batch| !batch.trim().is_empty()));
+        let config = SendConfig::default();
+        validate_batches(&batches, &config).unwrap();
+    }
+
+    #[test]
     fn explains_known_codes() {
         assert!(explain(-101, "x").contains("登录"));
-        assert!(explain(10031, "x").contains("频繁"));
+        assert!(explain(10030, "x").contains("同一秒"));
+        assert!(explain(10031, "x").contains("相同内容"));
+        assert!(explain(1003212, "x").contains("超出长度"));
+        assert!(explain(10032, "x").contains("超出长度"));
         assert!(explain(10203, "表情发送失败~").contains("官方客户端"));
         assert_eq!(explain(9999, "服务异常"), "服务异常（code=9999）");
     }

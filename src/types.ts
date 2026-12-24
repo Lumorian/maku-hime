@@ -335,6 +335,7 @@ export interface SendConfig {
 }
 
 export interface AppConfig {
+  config_version: number;
   server: ServerConfig;
   ui: UiConfig;
   overlay: OverlayConfig;

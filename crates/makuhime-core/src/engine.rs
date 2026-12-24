@@ -5,14 +5,14 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClientEvent, DanmakuClient, now_millis};
-use crate::config::{self, AppConfig, TtsProvider};
+use crate::config::{self, AppConfig, SEND_MAX_LENGTH, TtsProvider};
 use crate::emoticon;
 use crate::error::{Error, Result};
 use crate::history::{ExportFormat, HistoryStore};
@@ -121,17 +121,86 @@ struct CachedRoster {
 /// 超过这个时间还没更新，就退回 REST 榜，避免把早就离开的人一直挂在面板上。
 const ROSTER_TTL_MS: i64 = 10 * 60 * 1000;
 
-/// 两条弹幕之间的最小间隔。B 站对同一账号有频率限制（大约 5 秒一条），
-/// 这里留 1 秒余量；超长输入会被拆成多条，按这个节奏排队发出去。
-const SEND_INTERVAL: Duration = Duration::from_secs(6);
+/// 不同内容两条弹幕之间的最小间隔。
+///
+/// 实测 B 站按服务器自然秒限流：同一个秒内最多 1 条，跨秒即可再发。
+/// 不卡自然秒边界（服务器时钟与本地有抖动），统一留到 1.1 秒，稳定且不浪费速度。
+const SEND_INTERVAL: Duration = Duration::from_millis(1100);
 
-/// 命中「发送太频繁」后的重试等待。
-const SEND_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// 命中 10030（同一秒发送太快）后的重试等待。
+const SEND_RATE_RETRY_DELAY: Duration = Duration::from_millis(1200);
+
+/// 相同内容的最短重复间隔。实测同一条弹幕约 5 秒内重复会返回 10031，
+/// 本地提前按 5.5 秒卡住，避免先撞一次错误再重试。
+const SEND_DUPLICATE_INTERVAL: Duration = Duration::from_millis(5500);
+
+/// 命中 10031（相同内容太频繁）后的重试等待。
+const SEND_DUPLICATE_RETRY_DELAY: Duration = Duration::from_millis(5500);
+
+/// 限流错误最多重试几次。
+const SEND_MAX_ATTEMPTS: usize = 2;
+
+/// 后台待发送任务队列容量；队列满时在发出第一条前直接拒绝新请求。
+const SEND_QUEUE_CAPACITY: usize = 32;
+
+/// 同时等待发送的 HTTP 请求（首条弹幕 / 表情）上限。超过直接提示稍后再试，
+/// 避免大量并发请求在 `acquire_send_slot` 里无限堆积任务。
+const SEND_MAX_INFLIGHT: usize = 8;
+
+/// 后台队列里「还没发出去的分片」总配额。一个 64 片的长弹幕会占满它，
+/// 防止 32 个任务各自塞 63 片拖出几小时的发送队列。
+const SEND_QUEUE_CHUNK_CAPACITY: usize = sender::CHAT_MAX_CHUNKS;
 
 /// 发送节奏。所有房间共用（B 站的限制按账号算）。
+///
+/// `last` 和 `recent` 记录的是「已经预订出去的发送时刻」：在真正发 HTTP 请求前
+/// 先占位，这样任务在请求过程中被取消时，下一次也不会因为状态没更新而撞限流。
 #[derive(Debug, Default)]
 struct SendClock {
-    last: Option<std::time::Instant>,
+    /// 上一次预订的发送时间，用于不同内容的 1.1 秒间隔。
+    last: Option<Instant>,
+    /// 最近预订发送的内容及时间，用于相同内容的 5.5 秒冷却。
+    recent: Vec<(String, Instant)>,
+}
+
+impl SendClock {
+    fn prune(&mut self, now: Instant) {
+        self.recent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < SEND_DUPLICATE_INTERVAL);
+    }
+
+    /// 按当前节奏，距离下一次允许发送还要等多久。
+    fn wait_for(&self, key: &str, now: Instant) -> Duration {
+        let mut wait = Duration::ZERO;
+        if let Some(last) = self.last {
+            wait = wait.max(SEND_INTERVAL.saturating_sub(now.saturating_duration_since(last)));
+        }
+        if let Some((_, at)) = self.recent.iter().find(|(text, _)| text == key) {
+            wait = wait
+                .max(SEND_DUPLICATE_INTERVAL.saturating_sub(now.saturating_duration_since(*at)));
+        }
+        wait
+    }
+
+    /// 在拿到锁且确认可以立即发送后，占下这个时间点。
+    fn reserve(&mut self, key: &str, now: Instant) {
+        self.prune(now);
+        self.last = Some(now);
+        self.recent.push((key.to_string(), now));
+    }
+
+    /// 这一次预订最终没有发出去（限流错误会重试）时释放相同内容冷却。
+    /// `last` 仍然保留，所以下一条（包括重试）依然要等满 1.1 秒节奏；
+    /// 不释放的话，10030 的 1.2 秒重试会被自己刚占的 5.5 秒冷却挡住。
+    fn release(&mut self, key: &str, at: Instant) {
+        if let Some(pos) = self
+            .recent
+            .iter()
+            .rposition(|(item, reserved_at)| item == key && *reserved_at == at)
+        {
+            self.recent.remove(pos);
+        }
+    }
 }
 
 /// 排队等待发送的一批弹幕（长文本已经切好）。
@@ -145,6 +214,8 @@ struct SendJob {
     total: usize,
     credentials: Credentials,
     config: crate::config::SendConfig,
+    /// 占住这批后续分片在后台队列里的容量配额；处理完自动释放。
+    _queue_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 struct Inner {
@@ -169,10 +240,14 @@ struct Inner {
     echo_seq: std::sync::atomic::AtomicU64,
     /// 串行化「改配置 + 落盘」，避免多个入口互相覆盖
     config_io: tokio::sync::Mutex<()>,
-    /// 长弹幕发送队列：按 B 站频率限制逐条发出
-    send_tx: mpsc::UnboundedSender<SendJob>,
+    /// 长弹幕发送队列：有界，按 B 站频率限制逐条发出
+    send_tx: mpsc::Sender<SendJob>,
     /// 所有发送入口共用的节奏闸门
     send_gate: Arc<tokio::sync::Mutex<SendClock>>,
+    /// 同时在途的发送请求上限
+    send_limiter: Arc<Semaphore>,
+    /// 后台队列里尚未发送的分片总配额
+    send_queue_chunks: Arc<Semaphore>,
     started_at: i64,
     server_url: std::sync::Mutex<String>,
 }
@@ -236,8 +311,10 @@ impl Engine {
             }
         });
 
-        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<SendJob>();
+        let (send_tx, mut send_rx) = mpsc::channel::<SendJob>(SEND_QUEUE_CAPACITY);
         let send_gate = Arc::new(tokio::sync::Mutex::new(SendClock::default()));
+        let send_limiter = Arc::new(Semaphore::new(SEND_MAX_INFLIGHT));
+        let send_queue_chunks = Arc::new(Semaphore::new(SEND_QUEUE_CHUNK_CAPACITY));
 
         let engine = Self {
             inner: Arc::new(Inner {
@@ -259,6 +336,8 @@ impl Engine {
                 config_io: tokio::sync::Mutex::new(()),
                 send_tx,
                 send_gate: send_gate.clone(),
+                send_limiter,
+                send_queue_chunks,
                 started_at: now_millis(),
                 server_url: std::sync::Mutex::new(String::new()),
             }),
@@ -781,8 +860,8 @@ impl Engine {
             .ok_or(Error::NotLoggedIn)?;
         sender::validate_total(text)?;
         let send_config = self.inner.config.read().await.send.clone();
-        // B 站单条上限就是 20 字；配置里改大也不越过它，否则会被 10032 拒掉。
-        let max_units = send_config.max_length.clamp(1, 20);
+        // B 站单条上限是 80 字宽；配置里改大也不越过它，否则会被 1003212 拒掉。
+        let max_units = send_config.max_length.clamp(1, SEND_MAX_LENGTH);
         let chunks = sender::split_batches(text, max_units);
         if chunks.is_empty() {
             return Err(Error::Send {
@@ -790,6 +869,7 @@ impl Engine {
                 message: "弹幕内容不能为空".into(),
             });
         }
+        sender::validate_batches(&chunks, &send_config)?;
         let total = chunks.len();
         let mut job = SendJob {
             room_id,
@@ -798,19 +878,56 @@ impl Engine {
             total,
             credentials,
             config: send_config,
+            _queue_permit: None,
         };
+        // 同一时刻只允许少量请求在闸门前等待 / 发送；超出的直接拒绝，
+        // 防止无限并发任务堆积在 acquire_send_slot 里。
+        let _inflight = self
+            .inner
+            .send_limiter
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Send {
+                code: -1,
+                message: "当前发送请求过多，请稍后再试".into(),
+            })?;
         // 第一条同步发：登录过期 / 被禁言 / 风控这类错误要立刻回到输入条，
-        // 不能等后台队列再通过 WebSocket 提示。
+        // 不能等后台队列再通过 WebSocket 提示。先把后续分片的队列槽位和
+        // 分片总配额预订好，队列满时在发出第一条之前就拒绝。
+        let remaining = job.chunks.len().saturating_sub(1);
+        let queue_permit = if remaining > 0 {
+            Some(
+                self.inner
+                    .send_queue_chunks
+                    .clone()
+                    .try_acquire_many_owned(remaining as u32)
+                    .map_err(|_| Error::Send {
+                        code: -1,
+                        message: "发送队列已满，请稍后再试".into(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let permit = if job.chunks.len() > 1 {
+            Some(self.inner.send_tx.try_reserve().map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => Error::Send {
+                    code: -1,
+                    message: "发送队列已满，请稍后再试".into(),
+                },
+                mpsc::error::TrySendError::Closed(_) => Error::other("发送队列已关闭"),
+            })?)
+        } else {
+            None
+        };
         let first = job.chunks.remove(0);
         self.send_one_chunk(&job, &first).await?;
         self.publish_local_chat(job.room_id, &job.credentials, &first)
             .await;
-        if !job.chunks.is_empty() {
+        if let Some(permit) = permit {
             job.start = 1;
-            self.inner
-                .send_tx
-                .send(job)
-                .map_err(|_| Error::other("发送队列已关闭"))?;
+            job._queue_permit = queue_permit;
+            permit.send(job);
         }
         Ok(total)
     }
@@ -829,53 +946,81 @@ impl Engine {
                     } else {
                         "发送失败".to_string()
                     };
+                    let remaining = job.chunks.len().saturating_sub(index + 1);
+                    let suffix = if remaining > 0 {
+                        format!("，剩余 {remaining} 条未发送")
+                    } else {
+                        String::new()
+                    };
                     tracing::warn!(room_id = job.room_id, %err, "弹幕发送失败");
-                    self.notice("error", format!("{prefix}：{err}"));
+                    self.notice("error", format!("{prefix}：{err}{suffix}"));
                     return;
                 }
             }
         }
     }
 
-    /// 发一条，命中频率限制时自动后退重试。
+    /// 发一条，命中限流时按错误码分类等待后重试。
     async fn send_one_chunk(&self, job: &SendJob, chunk: &str) -> Result<()> {
+        sender::validate(chunk, &job.config)?;
+        let key = send_key(chunk, "");
         let mut attempts = 0;
         loop {
-            let result = {
-                let mut gate = self.acquire_send_slot().await;
-                let result = sender::send_danmaku(
-                    &self.inner.http,
-                    &job.credentials,
-                    job.room_id,
-                    chunk,
-                    &job.config,
-                )
-                .await;
-                gate.last = Some(std::time::Instant::now());
-                result
-            };
+            let reserved_at = self.acquire_send_slot(&key).await;
+            let result = sender::send_danmaku(
+                &self.inner.http,
+                &job.credentials,
+                job.room_id,
+                chunk,
+                &job.config,
+            )
+            .await;
             match result {
                 Ok(()) => return Ok(()),
-                Err(err) if attempts < 2 && is_rate_limited(&err) => {
+                Err(err) => {
+                    let Some(delay) = retry_delay(&err) else {
+                        self.release_send_slot(&key, reserved_at).await;
+                        return Err(err);
+                    };
+                    // 这次尝试没有发出去，释放占位；否则 10030 的 1.2 秒重试
+                    // 会被同内容 5.5 秒冷却挡住。
+                    self.release_send_slot(&key, reserved_at).await;
+                    if attempts >= SEND_MAX_ATTEMPTS {
+                        return Err(err);
+                    }
                     attempts += 1;
-                    tracing::warn!(attempts, "发送太频繁，等待后重试");
-                    tokio::time::sleep(SEND_RETRY_DELAY).await;
+                    tracing::warn!(attempts, ?delay, "发送受限，等待后重试");
+                    tokio::time::sleep(delay).await;
                 }
-                Err(err) => return Err(err),
             }
         }
     }
 
-    /// 等到距离上一条弹幕满 [SEND_INTERVAL]，再交出节奏闸门。
-    async fn acquire_send_slot(&self) -> tokio::sync::MutexGuard<'_, SendClock> {
-        let gate = self.inner.send_gate.lock().await;
-        if let Some(last) = gate.last {
-            let elapsed = last.elapsed();
-            if elapsed < SEND_INTERVAL {
-                tokio::time::sleep(SEND_INTERVAL - elapsed).await;
-            }
+    /// 等到同时满足「距上一条满 [SEND_INTERVAL]」和「相同内容满
+    /// [SEND_DUPLICATE_INTERVAL]」，并预订这个发送时间点。
+    ///
+    /// 锁只在计算 wait 和占位时持有；等待期间释放锁，所以相同内容的 5.5 秒冷却
+    /// 不会把其他内容 / 其他房间一起卡住。多个等待者会循环重试，先醒来的先占位。
+    async fn acquire_send_slot(&self, key: &str) -> Instant {
+        loop {
+            let wait = {
+                let mut gate = self.inner.send_gate.lock().await;
+                let now = Instant::now();
+                gate.prune(now);
+                let wait = gate.wait_for(key, now);
+                if wait.is_zero() {
+                    gate.reserve(key, now);
+                    return now;
+                }
+                wait
+            };
+            tokio::time::sleep(wait).await;
         }
-        gate
+    }
+
+    async fn release_send_slot(&self, key: &str, reserved_at: Instant) {
+        let mut gate = self.inner.send_gate.lock().await;
+        gate.release(key, reserved_at);
     }
 
     /// 把刚发出去的一条弹幕在本地弹幕墙里回显。
@@ -1058,9 +1203,32 @@ impl Engine {
     ) -> Result<()> {
         let credentials = self.creds().await?;
         let send_config = self.inner.config.read().await.send.clone();
-        {
-            // 和普通弹幕共用节奏闸门：表情也是弹幕，混着发同样会触发 10031
-            let mut gate = self.acquire_send_slot().await;
+        let url = url.trim();
+        if url.chars().count() > sender::EMOTICON_URL_MAX_CHARS {
+            return Err(Error::Send {
+                code: -2,
+                message: format!(
+                    "表情图片地址过长（最多 {} 个字符）",
+                    sender::EMOTICON_URL_MAX_CHARS
+                ),
+            });
+        }
+        let max_length = send_config.max_length.clamp(1, SEND_MAX_LENGTH);
+        sender::validate_emoticon(unique, text, max_length)?;
+        let key = send_key(text, unique);
+        let _inflight = self
+            .inner
+            .send_limiter
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Send {
+                code: -1,
+                message: "当前发送请求过多，请稍后再试".into(),
+            })?;
+        let mut attempts = 0;
+        loop {
+            // 和普通弹幕共用节奏闸门：表情也是弹幕，同样受 10030 / 10031 约束
+            let reserved_at = self.acquire_send_slot(&key).await;
             let result = sender::send_emoticon(
                 &self.inner.http,
                 &credentials,
@@ -1071,8 +1239,22 @@ impl Engine {
                 &send_config,
             )
             .await;
-            gate.last = Some(std::time::Instant::now());
-            result?;
+            match result {
+                Ok(()) => break,
+                Err(err) => {
+                    let Some(delay) = retry_delay(&err) else {
+                        self.release_send_slot(&key, reserved_at).await;
+                        return Err(err);
+                    };
+                    self.release_send_slot(&key, reserved_at).await;
+                    if attempts >= SEND_MAX_ATTEMPTS {
+                        return Err(err);
+                    }
+                    attempts += 1;
+                    tracing::warn!(attempts, ?delay, "表情发送受限，等待后重试");
+                    tokio::time::sleep(delay).await;
+                }
+            }
         }
 
         let seq = self
@@ -1385,9 +1567,26 @@ fn merge_member(merged: &mut BTreeMap<u64, AudienceMember>, incoming: AudienceMe
     }
 }
 
-/// 这条错误是不是「发送太频繁」，可以稍等后重试。
-fn is_rate_limited(err: &Error) -> bool {
-    matches!(err, Error::Send { code: 10031, .. })
+/// 限流错误对应的重试等待；不是可重试的限流错误时返回 `None`。
+fn retry_delay(err: &Error) -> Option<Duration> {
+    match err {
+        // 10030：同一秒发送太快，跨过秒边界再试
+        Error::Send { code: 10030, .. } => Some(SEND_RATE_RETRY_DELAY),
+        // 10031：相同内容约 5 秒内不能重复
+        Error::Send { code: 10031, .. } => Some(SEND_DUPLICATE_RETRY_DELAY),
+        _ => None,
+    }
+}
+
+/// 发送内容在限流器里的唯一键：普通文本与表情必须带不同的前缀，
+/// 否则文本 `emoticon:emoji_1` 会和「无文本大表情 emoji_1」撞在同一个冷却槽里。
+fn send_key(text: &str, unique: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        format!("emoticon:{}", unique.trim())
+    } else {
+        format!("text:{text}")
+    }
 }
 
 fn take_pending_echo(queue: &mut VecDeque<(String, i64)>, text: &str, now: i64) -> bool {
@@ -1547,5 +1746,58 @@ mod tests {
         let text = serde_json::to_string(&state).unwrap();
         assert!(text.contains("\"room_id\":12345"));
         assert!(text.contains("\"online\":null"));
+    }
+    #[test]
+    fn retry_delays_match_bilibili_rate_limit_codes() {
+        let code = |code| Error::Send {
+            code,
+            message: String::new(),
+        };
+        assert_eq!(retry_delay(&code(10030)), Some(SEND_RATE_RETRY_DELAY));
+        assert_eq!(retry_delay(&code(10031)), Some(SEND_DUPLICATE_RETRY_DELAY));
+        assert_eq!(retry_delay(&code(1003212)), None);
+        assert_eq!(retry_delay(&code(-101)), None);
+    }
+
+    #[test]
+    fn send_key_uses_text_or_emoticon_unique() {
+        assert_eq!(send_key("  你好  ", "emoji_1"), "text:你好");
+        assert_eq!(send_key("   ", "  emoji_1  "), "emoticon:emoji_1");
+        assert_eq!(send_key("", ""), "emoticon:");
+        assert_eq!(send_key("emoticon:emoji_1", ""), "text:emoticon:emoji_1");
+        assert_ne!(send_key("emoticon:emoji_1", ""), send_key("", "emoji_1"));
+    }
+
+    #[test]
+    fn send_clock_reserves_and_prunes_duplicate_window() {
+        let mut clock = SendClock::default();
+        let t0 = Instant::now();
+        assert_eq!(clock.wait_for("same", t0), Duration::ZERO);
+        clock.reserve("same", t0);
+        assert_eq!(clock.recent.len(), 1);
+        assert_eq!(clock.wait_for("same", t0), SEND_DUPLICATE_INTERVAL);
+        assert_eq!(clock.wait_for("other", t0), SEND_INTERVAL);
+        let t1 = t0 + SEND_DUPLICATE_INTERVAL - Duration::from_millis(1);
+        assert_eq!(clock.recent.len(), 1);
+        clock.prune(t1);
+        assert_eq!(clock.recent.len(), 1);
+        clock.prune(t0 + SEND_DUPLICATE_INTERVAL);
+        assert!(clock.recent.is_empty());
+        assert_eq!(
+            clock.wait_for("same", t0 + SEND_DUPLICATE_INTERVAL),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn send_clock_release_frees_duplicate_window_until_retry() {
+        let mut clock = SendClock::default();
+        let t0 = Instant::now();
+        clock.reserve("same", t0);
+        assert_eq!(clock.wait_for("same", t0), SEND_DUPLICATE_INTERVAL);
+        clock.release("same", t0);
+        assert!(clock.recent.is_empty());
+        // last 仍保留：重试最早也只能在 1.1 秒后，且不会被 5.5 秒冷却挡住。
+        assert_eq!(clock.wait_for("same", t0), SEND_INTERVAL);
     }
 }

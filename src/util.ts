@@ -68,8 +68,7 @@ export function formatPrice(price: number): string {
 
 /** 弹幕正文切成「文字 / 内联表情」片段，供弹幕墙渲染。 */
 export type ChatSegment =
-  | { kind: "text"; value: string }
-  | { kind: "emote"; emote: ChatEmoticon };
+  { kind: "text"; value: string } | { kind: "emote"; emote: ChatEmoticon };
 
 /**
  * 把正文按表情标记切开。
@@ -180,7 +179,9 @@ function stripControlChars(raw: string): string {
  * 直接塞进 src，至少能用 `data:` / `file:` 把用户浏览器的请求导向任意地址，
  * 所以这里只放行 http(s) 和常见位图的 data URI，其余一律当作没有图片。
  */
-export function safeImageUrl(raw: string | null | undefined): string | undefined {
+export function safeImageUrl(
+  raw: string | null | undefined,
+): string | undefined {
   if (!raw) return undefined;
   // 先去掉空白与控制字符：`java\nscript:` 这类变形绕不过去
   const cleaned = stripControlChars(raw);
@@ -200,116 +201,366 @@ export function safeImageUrl(raw: string | null | undefined): string | undefined
   return undefined;
 }
 
-/** 一条弹幕里 `[表情]` 这种标记的形态（B 站的表情名不含方括号）。 */
-const EMOTE_TOKEN = /\[[^[\]]{1,30}\]/g;
-
 /**
- * B 站服务端单条弹幕的**原始字符**上限（实测：54 个字符通过，55 个字符起
- * `1003212 超出限制长度`）。表情虽然按 1 个字计数，原始字符却照样占位，
- * 所以一条弹幕能放几个表情是被这个上限卡住的（`[滑稽]` 占 4 个字符，最多十三个）。
- */
-export const CHAT_RAW_MAX = 54;
-
-/**
- * 弹幕的「显示长度」：B 站把每个 `[表情]` 记 1 个字，其他字符各记 1 个字。
+ * B 站服务端单条弹幕的显示宽度上限（实测 `dm_config.length = 80`）。
  *
- * 官方输入框的 `n/20` 就是这个口径，所以 `[滑稽][滑稽][滑稽]` 是 3 个字而不是 18 个。
+ * 服务端不是按「字符数」算，也不是把 `[表情]` 整体算 1：
+ * ASCII / 半角符号 1，汉字 / 全角 / emoji 2，`[滑稽]` 按字符累加 = 6。
  */
-export function chatLength(text: string): number {
-  return text.replace(EMOTE_TOKEN, "x").length;
+export const CHAT_MAX_LENGTH = 80;
+
+/** Unicode 16 的 East Asian Width 为 W/F 的码点区间，与后端 `sender::WIDE_RANGES` 一致。 */
+const WIDE_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0x1100, 0x115f],
+  [0x231a, 0x231b],
+  [0x2329, 0x232a],
+  [0x23e9, 0x23ec],
+  [0x23f0, 0x23f0],
+  [0x23f3, 0x23f3],
+  [0x25fd, 0x25fe],
+  [0x2614, 0x2615],
+  [0x2630, 0x2637],
+  [0x2648, 0x2653],
+  [0x267f, 0x267f],
+  [0x268a, 0x268f],
+  [0x2693, 0x2693],
+  [0x26a1, 0x26a1],
+  [0x26aa, 0x26ab],
+  [0x26bd, 0x26be],
+  [0x26c4, 0x26c5],
+  [0x26ce, 0x26ce],
+  [0x26d4, 0x26d4],
+  [0x26ea, 0x26ea],
+  [0x26f2, 0x26f3],
+  [0x26f5, 0x26f5],
+  [0x26fa, 0x26fa],
+  [0x26fd, 0x26fd],
+  [0x2705, 0x2705],
+  [0x270a, 0x270b],
+  [0x2728, 0x2728],
+  [0x274c, 0x274c],
+  [0x274e, 0x274e],
+  [0x2753, 0x2755],
+  [0x2757, 0x2757],
+  [0x2795, 0x2797],
+  [0x27b0, 0x27b0],
+  [0x27bf, 0x27bf],
+  [0x2b1b, 0x2b1c],
+  [0x2b50, 0x2b50],
+  [0x2b55, 0x2b55],
+  [0x2e80, 0x2e99],
+  [0x2e9b, 0x2ef3],
+  [0x2f00, 0x2fd5],
+  [0x2ff0, 0x303e],
+  [0x3041, 0x3096],
+  [0x3099, 0x30ff],
+  [0x3105, 0x312f],
+  [0x3131, 0x318e],
+  [0x3190, 0x31e5],
+  [0x31ef, 0x321e],
+  [0x3220, 0x3247],
+  [0x3250, 0xa48c],
+  [0xa490, 0xa4c6],
+  [0xa960, 0xa97c],
+  [0xac00, 0xd7a3],
+  [0xf900, 0xfaff],
+  [0xfe10, 0xfe19],
+  [0xfe30, 0xfe52],
+  [0xfe54, 0xfe66],
+  [0xfe68, 0xfe6b],
+  [0xff01, 0xff60],
+  [0xffe0, 0xffe6],
+  [0x16fe0, 0x16fe4],
+  [0x16ff0, 0x16ff1],
+  [0x17000, 0x187f7],
+  [0x18800, 0x18cd5],
+  [0x18cff, 0x18d08],
+  [0x1aff0, 0x1aff3],
+  [0x1aff5, 0x1affb],
+  [0x1affd, 0x1affe],
+  [0x1b000, 0x1b122],
+  [0x1b132, 0x1b132],
+  [0x1b150, 0x1b152],
+  [0x1b155, 0x1b155],
+  [0x1b164, 0x1b167],
+  [0x1b170, 0x1b2fb],
+  [0x1d300, 0x1d356],
+  [0x1d360, 0x1d376],
+  [0x1f004, 0x1f004],
+  [0x1f0cf, 0x1f0cf],
+  [0x1f18e, 0x1f18e],
+  [0x1f191, 0x1f19a],
+  [0x1f200, 0x1f202],
+  [0x1f210, 0x1f23b],
+  [0x1f240, 0x1f248],
+  [0x1f250, 0x1f251],
+  [0x1f260, 0x1f265],
+  [0x1f300, 0x1f320],
+  [0x1f32d, 0x1f335],
+  [0x1f337, 0x1f37c],
+  [0x1f37e, 0x1f393],
+  [0x1f3a0, 0x1f3ca],
+  [0x1f3cf, 0x1f3d3],
+  [0x1f3e0, 0x1f3f0],
+  [0x1f3f4, 0x1f3f4],
+  [0x1f3f8, 0x1f43e],
+  [0x1f440, 0x1f440],
+  [0x1f442, 0x1f4fc],
+  [0x1f4ff, 0x1f53d],
+  [0x1f54b, 0x1f54e],
+  [0x1f550, 0x1f567],
+  [0x1f57a, 0x1f57a],
+  [0x1f595, 0x1f596],
+  [0x1f5a4, 0x1f5a4],
+  [0x1f5fb, 0x1f64f],
+  [0x1f680, 0x1f6c5],
+  [0x1f6cc, 0x1f6cc],
+  [0x1f6d0, 0x1f6d2],
+  [0x1f6d5, 0x1f6d7],
+  [0x1f6dc, 0x1f6df],
+  [0x1f6eb, 0x1f6ec],
+  [0x1f6f4, 0x1f6fc],
+  [0x1f7e0, 0x1f7eb],
+  [0x1f7f0, 0x1f7f0],
+  [0x1f90c, 0x1f93a],
+  [0x1f93c, 0x1f945],
+  [0x1f947, 0x1f9ff],
+  [0x1fa70, 0x1fa7c],
+  [0x1fa80, 0x1fa89],
+  [0x1fa8f, 0x1fac6],
+  [0x1face, 0x1fadc],
+  [0x1fadf, 0x1fae9],
+  [0x1faf0, 0x1faf8],
+  [0x20000, 0x2fffd],
+  [0x30000, 0x3fffd],
+];
+
+function charWidth(codePoint: number): number {
+  let low = 0;
+  let high = WIDE_RANGES.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const [start, end] = WIDE_RANGES[mid];
+    if (codePoint < start) high = mid - 1;
+    else if (codePoint > end) low = mid + 1;
+    else return 2;
+  }
+  return 1;
+}
+
+/** Unicode White_Space 属性，与 Rust `char::is_whitespace` / `str::trim()` 对齐。 */
+function isChatWhitespace(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x09 && codePoint <= 0x0d) ||
+    codePoint === 0x20 ||
+    codePoint === 0x85 ||
+    codePoint === 0xa0 ||
+    codePoint === 0x1680 ||
+    (codePoint >= 0x2000 && codePoint <= 0x200a) ||
+    codePoint === 0x2028 ||
+    codePoint === 0x2029 ||
+    codePoint === 0x202f ||
+    codePoint === 0x205f ||
+    codePoint === 0x3000
+  );
+}
+
+/**
+ * 与 Rust `str::trim()` 对齐的空白裁剪。
+ * JS 的 `String.prototype.trim()` 会裁掉 BOM（U+FEFF），却漏掉 U+0085，
+ * 而 Rust 恰好相反；两端不一致会让「前端允许、后端拒绝」。
+ */
+export function trimChat(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isChatWhitespace(text.charCodeAt(start))) start += 1;
+  while (end > start && isChatWhitespace(text.charCodeAt(end - 1))) end -= 1;
+  return text.slice(start, end);
+}
+
+/** 弹幕的显示宽度：B 站服务端实际使用的长度口径。 */
+export function chatLength(
+  text: string,
+  cap = Number.POSITIVE_INFINITY,
+): number {
+  let width = 0;
+  for (const char of text) {
+    width += charWidth(char.codePointAt(0) ?? 0);
+    if (width > cap) return width;
+  }
+  return width;
+}
+
+/** 表情标记最多这么长（与后端 `sender::EMOTE_TOKEN_MAX_CHARS` 一致）。 */
+const EMOTE_TOKEN_MAX_CHARS = 30;
+
+interface ChatToken {
+  value: string;
+  width: number;
+  next: number;
+}
+
+/**
+ * 从 `start` 读取一个 token（单个码点或完整 `[表情]` 标记）。
+ * 直接按字符串下标扫描，避免为超大粘贴内容一次性构造整个码点数组。
+ */
+function readChatToken(text: string, start: number): ChatToken | null {
+  const cp = text.codePointAt(start);
+  if (cp === undefined) return null;
+  const first = String.fromCodePoint(cp);
+  if (first === "[") {
+    let cursor = start + 1;
+    let interior = 0;
+    let value = "[";
+    while (cursor < text.length && interior <= EMOTE_TOKEN_MAX_CHARS) {
+      const nextCp = text.codePointAt(cursor);
+      if (nextCp === undefined) break;
+      const next = String.fromCodePoint(nextCp);
+      if (next === "]") {
+        if (interior === 0) break;
+        value += "]";
+        let width = 0;
+        for (const char of value) width += charWidth(char.codePointAt(0) ?? 0);
+        return { value, width, next: cursor + next.length };
+      }
+      if (next === "[" || interior === EMOTE_TOKEN_MAX_CHARS) break;
+      value += next;
+      interior += 1;
+      cursor += next.length;
+    }
+  }
+  return { value: first, width: charWidth(cp), next: start + first.length };
 }
 
 /**
  * 一次输入最多拆成这么多条弹幕（防止把一整本书粘进来刷屏）。
- * 与后端 `sender::CHAT_TOTAL_MAX` 保持一致。
+ * 按显示宽度计，与后端 `sender::CHAT_TOTAL_MAX` 保持一致。
  */
 export const CHAT_TOTAL_MAX = 2000;
 
-/** 整段输入的原始字符上限（表情标记也占字符）。 */
-export const CHAT_TOTAL_RAW_MAX = 8000;
+/** 一次输入最多拆成这么多条弹幕，与后端 `sender::CHAT_MAX_CHUNKS` 保持一致。 */
+export const CHAT_MAX_CHUNKS = 64;
 
-/** 整段输入是否在总上限内（单条上限由服务端分批处理）。 */
+/** 整段输入是否在总上限内（单条上限由分批逻辑处理）。 */
 export function chatWithinTotal(text: string): boolean {
-  const trimmed = text.trim();
-  return chatLength(trimmed) <= CHAT_TOTAL_MAX && trimmed.length <= CHAT_TOTAL_RAW_MAX;
+  return chatLength(trimChat(text), CHAT_TOTAL_MAX) <= CHAT_TOTAL_MAX;
+}
+
+/** 分批计划里是否存在本地就能发现的问题。 */
+export function chatPlanProblem(
+  batches: string[],
+  maxUnits: number,
+): "oversize" | "too_many" | null {
+  const limit = Math.max(1, Math.min(CHAT_MAX_LENGTH, Math.floor(maxUnits) || 1));
+  if (batches.length > CHAT_MAX_CHUNKS) return "too_many";
+  if (batches.some((batch) => chatLength(batch, limit) > limit)) {
+    return "oversize";
+  }
+  return null;
+}
+
+/** 输入框单条上限：把配置值夹到 1..`CHAT_MAX_LENGTH`，非法值回退默认。 */
+export function chatChunkSize(
+  maxUnits: number | null | undefined,
+): number {
+  return Math.max(
+    1,
+    Math.min(Math.floor(maxUnits ?? CHAT_MAX_LENGTH) || 1, CHAT_MAX_LENGTH),
+  );
+}
+
+/** 按后端的预订节奏估算这批弹幕发完需要多少秒（不同内容 1.1 秒，相同内容 5.5 秒）。 */
+export function chatPlanDuration(batches: string[], interval = 1.1): number {
+  let at = 0;
+  let last: number | null = null;
+  const recent = new Map<string, number>();
+  for (const [index, batch] of batches.entries()) {
+    const key = trimChat(batch);
+    let next = index === 0 ? 0 : at + interval;
+    const previous = recent.get(key);
+    if (previous != null) next = Math.max(next, previous + 5.5);
+    at = next;
+    last = at;
+    recent.set(key, at);
+  }
+  return last ?? 0;
 }
 
 /**
- * 把长文本按「单条最多 maxUnits 个字 / rawMax 个字符」预演切成多条。
+ * 把长文本按「单条最多 maxUnits 字宽」预演切成多条。
  *
  * 只用于输入框里提示「会分几条发」，真正发送时服务端还会按同一套规则再切一次。
  * 切分不会把 `[表情]` 标记拆成半截。
  */
-export function planChatBatches(
-  text: string,
-  maxUnits: number,
-  rawMax: number = CHAT_RAW_MAX,
-): string[] {
-  const trimmed = text.trim();
+export function planChatBatches(text: string, maxUnits: number): string[] {
+  const trimmed = trimChat(text);
   if (!trimmed) return [];
-  const limit = Math.max(1, maxUnits);
+  const limit = Math.max(
+    1,
+    Math.min(CHAT_MAX_LENGTH, Math.floor(maxUnits) || 1),
+  );
   const batches: string[] = [];
   let current = "";
-  let units = 0;
-  let raw = 0;
+  let width = 0;
   let index = 0;
   while (index < trimmed.length) {
-    EMOTE_TOKEN.lastIndex = index;
-    const match = EMOTE_TOKEN.exec(trimmed);
-    const isToken = match !== null && match.index === index;
-    const value = isToken ? match[0] : trimmed[index];
-    if (current && (units + 1 > limit || raw + value.length > rawMax)) {
-      batches.push(current);
+    const token = readChatToken(trimmed, index);
+    if (!token) break;
+    index = token.next;
+    if (current && width + token.width > limit) {
+      // 与 Rust split_batches 一致：丢掉边界上可能攒出的纯空白分片。
+      if (trimChat(current)) batches.push(current);
       current = "";
-      units = 0;
-      raw = 0;
+      width = 0;
     }
-    current += value;
-    units += 1;
-    raw += value.length;
-    index += value.length;
+    current += token.value;
+    width += token.width;
   }
-  if (current) batches.push(current);
+  if (current && trimChat(current)) batches.push(current);
   return batches;
 }
 
 /**
- * 按上限截断，**不拆开表情标记**（否则会得到 `[doge_金箍][d` 这种半截文本）。
- *
- * 同时受「显示长度」和「原始字符」两个约束，跟 B 站的接受范围保持一致。
+ * 按显示宽度上限截断，**不拆开表情标记**（否则会得到 `[doge_金箍][d` 这种半截文本）。
  */
-export function clipChat(text: string, maxUnits: number, rawMax: number = CHAT_RAW_MAX): string {
+export function clipChat(text: string, maxUnits: number): string {
+  if (!(maxUnits > 0)) return "";
   let out = "";
   let units = 0;
   let index = 0;
   while (index < text.length) {
-    EMOTE_TOKEN.lastIndex = index;
-    const match = EMOTE_TOKEN.exec(text);
-    const value = match && match.index === index ? match[0] : text[index];
-    const cost = match && match.index === index ? 1 : 1;
-    if (units + cost > maxUnits || out.length + value.length > rawMax) break;
-    out += value;
-    units += cost;
-    index += value.length;
+    const token = readChatToken(text, index);
+    if (!token) break;
+    if (units + token.width > maxUnits) break;
+    out += token.value;
+    units += token.width;
+    index = token.next;
   }
   return out;
 }
 
-/** 这条内容能不能发出去（显示长度与原始字符都过）。 */
-export function chatFits(text: string, maxUnits: number, rawMax: number = CHAT_RAW_MAX): boolean {
-  const trimmed = text.trim();
-  return chatLength(trimmed) <= maxUnits && trimmed.length <= rawMax;
+/** 这条内容能不能放成一条弹幕（显示宽度与单个 token 都过）。 */
+export function chatFits(text: string, maxUnits: number): boolean {
+  const limit = Math.max(1, Math.min(CHAT_MAX_LENGTH, Math.floor(maxUnits) || 1));
+  const batches = planChatBatches(text, limit);
+  return batches.length === 1 && chatPlanProblem(batches, limit) === null;
 }
 
 /** 表情图地址：只认「看起来是图片」的 http(s) 地址。 */
-export function emoteImageUrl(raw: string | null | undefined): string | undefined {
+export function emoteImageUrl(
+  raw: string | null | undefined,
+): string | undefined {
   const src = safeImageUrl(raw);
   if (!src) return undefined;
   // 颜文字包的 url 字段其实是文字本身，safeImageUrl 会把它当相对路径拼成本地地址，
   // 直接塞进 src 就是一张碎图。这里按扩展名再筛一次。
-  return /\.(png|jpe?g|gif|webp|avif|bmp)(?:[?#].*)?$/i.test(src) ? src : undefined;
+  return /\.(png|jpe?g|gif|webp|avif|bmp)(?:[?#].*)?$/i.test(src)
+    ? src
+    : undefined;
 }
 
-export function cn(...values: Array<string | false | null | undefined>): string {
+export function cn(
+  ...values: Array<string | false | null | undefined>
+): string {
   return values.filter(Boolean).join(" ");
 }

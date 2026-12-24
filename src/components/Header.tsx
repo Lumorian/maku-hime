@@ -4,12 +4,15 @@ import { useStore } from "../store";
 import type { RoomState, Snapshot } from "../types";
 import type { Emoticon } from "../types";
 import {
+  CHAT_MAX_CHUNKS,
   CHAT_TOTAL_MAX,
-  CHAT_TOTAL_RAW_MAX,
+  chatChunkSize,
   chatLength,
-  chatWithinTotal,
+  chatPlanDuration,
+  chatPlanProblem,
   clipChat,
   planChatBatches,
+  trimChat,
   cn,
   formatCount,
   liveBadge,
@@ -95,22 +98,39 @@ export function RoomHeader({
   return (
     <header className="room-header">
       <div className="room-title">
-        <span className={cn("badge", badge.dot === "live" ? "badge-live" : "badge-muted")}>
+        <span
+          className={cn(
+            "badge",
+            badge.dot === "live" ? "badge-live" : "badge-muted",
+          )}
+        >
           <span className={cn("live-dot", badge.dot === "live" && "is-live")} />
           {badge.text}
-          {room.live_status === 1 && room.online_text ? ` · ${onlineLabel(room)}` : ""}
+          {room.live_status === 1 && room.online_text
+            ? ` · ${onlineLabel(room)}`
+            : ""}
         </span>
         <h1 title={room.title}>{room.title || `房间 ${room.room_id}`}</h1>
-        <span className={cn("conn", room.connected ? "is-on" : "is-off")}>{connection}</span>
+        <span className={cn("conn", room.connected ? "is-on" : "is-off")}>
+          {connection}
+        </span>
       </div>
 
       <div className="header-actions">
         {snapshot?.login.logged_in && snapshot.login.uid === room.uid && (
           <button
             type="button"
-            className={cn("ghost", "live-button", room.live_status === 1 && "is-live")}
+            className={cn(
+              "ghost",
+              "live-button",
+              room.live_status === 1 && "is-live",
+            )}
             onClick={onOpenLive}
-            title={room.live_status === 1 ? "直播中：查看推流信息或停播" : "开播并获取推流地址"}
+            title={
+              room.live_status === 1
+                ? "直播中：查看推流信息或停播"
+                : "开播并获取推流地址"
+            }
           >
             <IconBroadcast size={15} />
             {room.live_status === 1 ? "直播中" : "开播"}
@@ -127,7 +147,12 @@ export function RoomHeader({
             直播间设置
           </button>
         )}
-        <button type="button" className="ghost" onClick={refresh} disabled={refreshing}>
+        <button
+          type="button"
+          className="ghost"
+          onClick={refresh}
+          disabled={refreshing}
+        >
           <IconRefresh size={15} />
           刷新
         </button>
@@ -149,12 +174,16 @@ export function RoomHeader({
       <div className="room-meta">
         <span title="主播">{room.uname || "未知主播"}</span>
         <span title="分区">
-          {room.parent_area ? `${room.parent_area} · ${room.area}` : room.area || "—"}
+          {room.parent_area
+            ? `${room.parent_area} · ${room.area}`
+            : room.area || "—"}
         </span>
         <span title="人气值（热度）">人气 {formatCount(room.popularity)}</span>
         <span title="粉丝数">粉丝 {formatCount(room.attention)}</span>
         {room.online != null && (
-          <span title="高能榜在线人数">在线 {room.online_text || formatCount(room.online)}</span>
+          <span title="高能榜在线人数">
+            在线 {room.online_text || formatCount(room.online)}
+          </span>
         )}
         <span title="本房间收到的事件数">{room.message_count} 条</span>
         <span title="最近一条弹幕时间">最近 {timeAgo(room.last_event_at)}</span>
@@ -171,7 +200,9 @@ export function RoomHeader({
       )}
 
       {snapshot?.login.logged_in === false && (
-        <div className="header-hint">只看弹幕不需要登录；想发弹幕请先在左下角扫码登录</div>
+        <div className="header-hint">
+          只看弹幕不需要登录；想发弹幕请先在左下角扫码登录
+        </div>
       )}
     </header>
   );
@@ -190,13 +221,24 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // maxLength 是「每条」弹幕的显示长度（表情算 1 个字），不是整段输入的
-  // 上限：超出的部分由服务端按 B 站频率逐条发出。
-  const chunkSize = Math.min(snapshot?.config.send.max_length ?? 20, 20);
+  // 单条上限按 B 站服务端的显示宽度算：ASCII 算 1，汉字/全角/emoji 算 2，
+  // [表情] 按字符逐个累加；超出的部分由服务端按 B 站频率逐条发出。
+  const chunkSize = chatChunkSize(snapshot?.config.send.max_length);
   const loggedIn = snapshot?.login.logged_in ?? false;
-  const units = chatLength(text);
-  const batches = planChatBatches(text, chunkSize);
-  const overLimit = !chatWithinTotal(text);
+  const trimmed = trimChat(text);
+  const units = chatLength(trimmed, CHAT_TOTAL_MAX);
+  const overTotal = units > CHAT_TOTAL_MAX;
+  // 超过总上限时不再做整套分批预演，避免粘贴超大文本卡住渲染。
+  const batches = overTotal ? [] : planChatBatches(text, chunkSize);
+  const problem = overTotal ? null : chatPlanProblem(batches, chunkSize);
+  const overLimit = overTotal || problem !== null;
+  const limitMessage = overTotal
+    ? `一次最多发送 ${CHAT_TOTAL_MAX} 字宽（按显示宽度计，汉字/全角/emoji 算 2），当前 ${units}`
+    : problem === "oversize"
+      ? `单条上限 ${chunkSize} 字宽放不下当前内容中的一个字符或表情，请调大单条上限`
+      : problem === "too_many"
+        ? `一次最多拆成 ${CHAT_MAX_CHUNKS} 条发送，请减少内容或调大单条上限`
+        : null;
   // 超字数时只禁用「发送」，绝不能禁用输入框：
   // 一旦输入框 disabled，退格键就收不到事件，用户会被卡死在超限状态里。
   const inputDisabled = !room || !loggedIn || sending;
@@ -204,15 +246,17 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!room || !text.trim() || sending || overLimit) return;
+    if (!room || !trimmed || sending || overLimit) return;
+    const seconds = Math.ceil(chatPlanDuration(batches));
     setSending(true);
     try {
-      const result = await api.send(room.room_id, text.trim());
+      const result = await api.send(room.room_id, trimmed);
       setText("");
-      if ((result.chunks ?? 1) > 1) {
+      const chunks = result.chunks ?? 1;
+      if (chunks > 1) {
         toast(
           "info",
-          `已拆成 ${result.chunks} 条，按 B 站频率逐条发送（约 ${result.chunks * 6} 秒发完）`,
+          `已拆成 ${chunks} 条，按 B 站频率逐条发送（约 ${seconds} 秒发完）`,
         );
       }
     } catch (error) {
@@ -243,7 +287,6 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
     const next = clipChat(
       `${text.slice(0, start)}${value}${text.slice(end)}`,
       CHAT_TOTAL_MAX,
-      CHAT_TOTAL_RAW_MAX,
     );
     const caret = Math.min(start + value.length, next.length);
     setText(next);
@@ -269,8 +312,7 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           ref={inputRef}
           value={text}
           onChange={(event) => setText(event.target.value)}
-          // 单条上限交给服务端分批；这里只拦整段输入的合理上限
-          maxLength={CHAT_TOTAL_RAW_MAX}
+          // 单条上限交给服务端分批；总上限按显示宽度校验，不设原始字符 maxLength
           placeholder={
             !room
               ? "先订阅一个直播间"
@@ -281,21 +323,19 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           disabled={inputDisabled}
           aria-label="弹幕输入框"
           title={
-            overLimit
-              ? `一次最多发送 ${CHAT_TOTAL_MAX} 个字，当前 ${units} 个字`
-              : batches.length > 1
-                ? `将自动拆成 ${batches.length} 条发送（每条最多 ${chunkSize} 字）`
-                : undefined
+            limitMessage ??
+            (batches.length > 1
+              ? `将自动拆成 ${batches.length} 条发送（每条最多 ${chunkSize} 字宽，约 1.1 秒/条）`
+              : undefined)
           }
         />
         <span
-          className={cn(
-            "composer-counter",
-            (overLimit || text.length > CHAT_TOTAL_RAW_MAX) && "is-over",
-          )}
+          className={cn("composer-counter", overLimit && "is-over")}
           aria-live="polite"
         >
-          {batches.length > 1 ? `${units} 字 · ${batches.length} 条` : `${units}/${chunkSize}`}
+          {batches.length > 1
+            ? `${units} 字宽 · ${batches.length} 条`
+            : `${units}/${chunkSize}`}
         </span>
         {loggedIn && room && (
           <button
@@ -310,7 +350,7 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           </button>
         )}
         {loggedIn ? (
-          <button type="submit" disabled={sendDisabled || !text.trim()}>
+          <button type="submit" disabled={sendDisabled || !trimmed}>
             <IconSend size={15} />
             发送
           </button>
