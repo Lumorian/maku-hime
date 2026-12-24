@@ -1,18 +1,16 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { api } from "./api";
-import type { ChatEmoticon, EmoticonPackage } from "./types";
+import type { ChatEmoticon, Emoticon, EmoticonPackage } from "./types";
 import { emoteImageUrl } from "./util";
 
 /**
- * 表情文本 → 表情图（`"[doge_金箍]"` → 图）。
+ * 表情文本 → 表情图（`"[滑稽]"` → 图）。
  *
- * 为什么需要它：B 站下发的弹幕只在 `emots` 里给「文本 → 图片」对照表，
- * 而且**只给它在服务端展开过的表情**。装扮包、IP 联动包、部分较新的小黄脸
- * （`[doge_金箍]`、`[牧神记_一剑开皇]`、`[tv_坏笑]`…）不会展开，于是直播间里
- * （包括 B 站官方网页/手机）只剩一串 `[包名_表情名]` 文字。
- *
- * 本客户端能拿到表情面板，所以自己建一份目录：正文里认不出的表情标记，
- * 照目录换成图。这样至少幕姬的三个展示面（面板 / 悬浮窗 / OBS）是对的。
+ * B 站下发的弹幕只在 `emots` 里给「文本 → 图片」对照表，而且只给它
+ * 服务端展开过的表情。本目录是兜底：当 `emots` 缺失时，把**直播间确实会
+ * 展开的经典小黄脸**换成图。装扮包、IP 联动包、`tv_` 系列、动态大表情
+ * 不在这里——它们发到 B 站直播间只会显示方括号文字，幕姬也不应替它们
+ * 伪造一张图。
  */
 export type EmoteCatalog = Record<string, ChatEmoticon>;
 
@@ -27,10 +25,129 @@ function notify(): void {
   for (const listener of listeners) listener();
 }
 
-/** 把面板里的表情包摊平成「文本 → 图」，只收图片类表情。 */
+/**
+ * B 站直播间真正会展开的文本表情。
+ *
+ * 这段列表来自 2026-11-18 实际打开 B 站直播间「表情包」面板后，
+ * 面板里全部 82 个纯方括号文本表情（不含动态大表情、装扮包、
+ * 紫罗兰/喵/拜年纪等带展示名的包）。评论区 `GetEmoticons` 返回的
+ * 227 个小黄脸里，有大量只在评论区可用、直播间不展开的条目：
+ * `[福]`、`[兔年]`、`[doge]`、`[星星眼]`、`[喜欢]` 等都不在直播
+ * 面板里，发出去只会显示方括号文字。
+ *
+ * 因此这里以 B 站直播面板为唯一白名单，而不是用 ID / 下划线猜测。
+ */
+const LIVE_PACKAGE_ID = 1;
+const LIVE_PACKAGE_KIND = 100;
+const LIVE_TEXT = /^\[[^[\]]{1,30}\]$/;
+const LIVE_TEXT_ALLOW = new Set([
+  "[OH]",
+  "[OK]",
+  "[dog]",
+  "[doge2]",
+  "[一般]",
+  "[三星堆]",
+  "[不行]",
+  "[亲亲]",
+  "[保佑]",
+  "[偷笑]",
+  "[傲娇]",
+  "[再见]",
+  "[冷]",
+  "[出窍]",
+  "[加油]",
+  "[可怜]",
+  "[吃瓜]",
+  "[吐了啊]",
+  "[吓]",
+  "[呆]",
+  "[哇]",
+  "[哈欠]",
+  "[响指]",
+  "[喝彩]",
+  "[嘘]",
+  "[囧]",
+  "[墨镜]",
+  "[大哭]",
+  "[大笑]",
+  "[奸笑]",
+  "[妙]",
+  "[委屈]",
+  "[嫌弃]",
+  "[害羞]",
+  "[微笑]",
+  "[惊喜]",
+  "[惊讶]",
+  "[手机]",
+  "[抓狂]",
+  "[抱抱]",
+  "[抱拳]",
+  "[捂脸2]",
+  "[捂脸]",
+  "[摊手]",
+  "[撇嘴]",
+  "[无语]",
+  "[歪嘴笑]",
+  "[比心]",
+  "[汤圆]",
+  "[波吉]",
+  "[泼水]",
+  "[流汗]",
+  "[滑稽]",
+  "[热]",
+  "[爱]",
+  "[牛]",
+  "[瓜子]",
+  "[生气]",
+  "[生病]",
+  "[疼]",
+  "[白眼]",
+  "[笑]",
+  "[笑哭]",
+  "[给力]",
+  "[耶]",
+  "[花]",
+  "[藏狐]",
+  "[虎年]",
+  "[调皮]",
+  "[赞]",
+  "[跪了]",
+  "[酸]",
+  "[金钱豹]",
+  "[问号]",
+  "[防护]",
+  "[阴险]",
+  "[难过]",
+  "[鬼魂]",
+  "[鼓掌]",
+  "[鼠]",
+  "[鼻子]",
+  "[龇牙]",
+]);
+
+/** 是否是「发到 B 站直播间后会被服务端展开」的文本表情。 */
+export function isLiveTextEmote(emote: Emoticon): boolean {
+  const text = emote.text?.trim() ?? "";
+  if (!LIVE_TEXT.test(text)) return false;
+  if (emote.unique_name.trim()) return false;
+  return LIVE_TEXT_ALLOW.has(text);
+}
+
+/** 只保留可发送的经典小黄脸包；没有可发送表情时返回空数组。 */
+export function liveTextPackages(packages: EmoticonPackage[]): EmoticonPackage[] {
+  return packages
+    .filter((pack) => pack.id === LIVE_PACKAGE_ID && pack.kind === LIVE_PACKAGE_KIND)
+    .map((pack) => ({
+      ...pack,
+      emoticons: pack.emoticons.filter(isLiveTextEmote),
+    }))
+    .filter((pack) => pack.emoticons.length > 0);
+}
+
+/** 把面板里的表情包摊平成「文本 → 图」，只收可发送的经典文本表情。 */
 export function buildEmoteCatalog(packages: EmoticonPackage[]): EmoteCatalog {
   const catalog: EmoteCatalog = {};
-  for (const pack of packages) {
+  for (const pack of liveTextPackages(packages)) {
     for (const emote of pack.emoticons) {
       const text = emote.text?.trim();
       // 颜文字包的 url 字段其实是文字本身，没有图可换

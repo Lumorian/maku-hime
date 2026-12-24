@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useStore } from "../store";
 import type { AreaOptions, RoomArea, RoomSettings, RoomState, Snapshot } from "../types";
-import { cn } from "../util";
+import { cn, safeImageUrl } from "../util";
 import { IconClose, IconImage, IconRefresh } from "./icons";
 
 interface RoomSettingsPanelProps {
@@ -49,6 +49,14 @@ export function RoomSettingsPanel({ room, snapshot, onClose }: RoomSettingsPanel
   const [coverData, setCoverData] = useState<string | null>(null);
   const [coverUrl, setCoverUrl] = useState("");
   const [coverBusy, setCoverBusy] = useState(false);
+  // 记住加载失败的那个地址：换图 / 换链接后自动重新尝试，不需要额外 effect
+  const [brokenCover, setBrokenCover] = useState<string | null>(null);
+
+  // 本地选图优先；其次是输入框里的链接；最后是 B 站当前封面。
+  // 统一过 safeImageUrl：协议相对地址（//i0.hdslb.com/...）与非法地址都在这里处理。
+  const previewSource = coverData ?? (coverUrl.trim() || settings?.cover || "");
+  const preview = safeImageUrl(previewSource);
+  const coverBroken = preview != null && brokenCover === preview;
 
   const isAnchor = snapshot.login.logged_in && snapshot.login.uid === room.uid;
 
@@ -265,14 +273,15 @@ export function RoomSettingsPanel({ room, snapshot, onClose }: RoomSettingsPanel
                 <span className="field-label">直播间封面</span>
                 <div className="cover-row">
                   <div className="cover-preview">
-                    {(coverData || coverUrl.trim() || settings.cover) ? (
+                    {preview && !coverBroken ? (
                       <img
-                        src={coverData ?? (coverUrl.trim() || settings.cover)}
+                        src={preview}
                         alt="直播间封面预览"
                         referrerPolicy="no-referrer"
+                        onError={() => setBrokenCover(preview)}
                       />
                     ) : (
-                      <span>还没有封面</span>
+                      <span>{preview ? "封面加载失败" : "还没有封面"}</span>
                     )}
                   </div>
                   <div className="cover-side">

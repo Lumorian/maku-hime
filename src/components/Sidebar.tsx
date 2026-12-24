@@ -3,7 +3,7 @@ import { api } from "../api";
 import { useStore } from "../store";
 import type { Snapshot } from "../types";
 import { cn, formatCount, safeImageUrl } from "../util";
-import { IconPlus, IconTrash, Logo } from "./icons";
+import { IconPlus, IconQr, IconTrash, Logo } from "./icons";
 
 interface SidebarProps {
   snapshot: Snapshot;
@@ -109,7 +109,10 @@ export function Sidebar({ snapshot, onLogin }: SidebarProps) {
           );
         })}
         {snapshot.rooms.length === 0 && (
-          <li className="room-empty">还没有订阅房间，先加一个正在直播的房间号。</li>
+          <li className="room-empty">
+            <p>还没有订阅房间</p>
+            <span>输入房间号或直播间链接</span>
+          </li>
         )}
       </ul>
 
@@ -139,7 +142,9 @@ export function Sidebar({ snapshot, onLogin }: SidebarProps) {
             </>
           ) : (
             <>
-              <span className="account-fallback">?</span>
+              <span className="account-fallback">
+                <IconQr size={13} />
+              </span>
               <span className="account-name">扫码登录</span>
             </>
           )}

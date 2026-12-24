@@ -83,6 +83,7 @@ function snapshot(maxRows = 50): Snapshot {
         read_gift: true,
         read_guard: true,
         read_super_chat: true,
+        read_enter: true,
         min_super_chat_price: 0,
         max_chars: 60,
         max_queue: 32,

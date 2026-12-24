@@ -1,5 +1,6 @@
 import type {
   AppConfig,
+  AudienceInfo,
   AreaOptions,
   CoverOutcome,
   Emoticon,
@@ -35,12 +36,17 @@ function authHeaders(): Record<string, string> {
   return token ? { "x-maku-token": token } : {};
 }
 
-function candidateBases(): string[] {
+function injectedPort(): number | null {
   const injected = (window as unknown as { __MAKU_HIME_PORT__?: number })
     .__MAKU_HIME_PORT__;
+  return typeof injected === "number" ? injected : null;
+}
+
+function candidateBases(): string[] {
+  const port = injectedPort();
   // 只认「注入的端口」和「同源」两个候选：
   // 扫 3939-3948 这类跨源探测在新版 CORS 下必然失败，也没有意义。
-  return injected ? [`http://127.0.0.1:${injected}`, ""] : [""];
+  return port !== null ? [`http://127.0.0.1:${port}`, ""] : [""];
 }
 
 export async function apiBase(): Promise<string> {
@@ -65,6 +71,86 @@ export async function apiBase(): Promise<string> {
 /** 后端换了端口（重启、多实例）时，让下一次调用重新探测。 */
 export function resetApiBase(): void {
   resolvedBase = null;
+}
+
+/** 启动页诊断：对每个候选地址探一次 `/api/health` 的结果。 */
+export interface HealthProbe {
+  /** 候选地址前缀（空字符串表示同源） */
+  base: string;
+  /** 实际请求的 URL */
+  url: string;
+  ok: boolean;
+  /** HTTP 状态码；网络层失败（连不上）时为 null */
+  status: number | null;
+  /** 服务端错误码，例如 forbidden_origin / unauthorized */
+  code: string | null;
+  /** 一句话结论，直接显示给人看 */
+  detail: string;
+}
+
+/**
+ * 逐个候选地址探一次 `/api/health`，把失败原因原样记下来。
+ *
+ * 和 [apiBase] 的区别：不静默吞掉错误，也不缓存失败结果。启动页卡住时用它
+ * 告诉用户「到底卡在哪一步」——是端口没注入、服务没起，还是被来源校验拒了。
+ */
+export async function probeHealth(): Promise<HealthProbe[]> {
+  const probes: HealthProbe[] = [];
+  for (const base of candidateBases()) {
+    const url = `${base}/api/health`;
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(1500) });
+      if (response.ok) {
+        // 探通了就顺手把缓存修好，页面不必刷新也能自己恢复
+        resolvedBase = base;
+        probes.push({ base, url, ok: true, status: response.status, code: null, detail: "正常" });
+        continue;
+      }
+      const { code, message } = await readError(response);
+      const label = [`HTTP ${response.status}`, code].filter(Boolean).join(" ");
+      probes.push({
+        base,
+        url,
+        ok: false,
+        status: response.status,
+        code,
+        detail: message ? `${label}：${message}` : label,
+      });
+    } catch (error) {
+      probes.push({
+        base,
+        url,
+        ok: false,
+        status: null,
+        code: null,
+        detail: error instanceof Error ? `连不上（${error.message}）` : "连不上",
+      });
+    }
+  }
+  return probes;
+}
+
+/** 连接诊断用的环境信息（不含令牌本身）。 */
+export function connectionInfo(): { origin: string; port: number | null; hasToken: boolean } {
+  return {
+    origin: typeof window === "undefined" ? "" : window.location.origin,
+    port: injectedPort(),
+    hasToken: apiToken() !== "",
+  };
+}
+
+async function readError(response: Response): Promise<{ code: string | null; message: string | null }> {
+  try {
+    const payload = (await response.json()) as {
+      error?: { code?: unknown; message?: unknown };
+    };
+    return {
+      code: typeof payload.error?.code === "string" ? payload.error.code : null,
+      message: typeof payload.error?.message === "string" ? payload.error.message : null,
+    };
+  } catch {
+    return { code: null, message: null };
+  }
 }
 
 export async function socketUrl(): Promise<string> {
@@ -139,8 +225,11 @@ export const api = {
   refreshRoom: (roomId: number) =>
     request<RoomState>(`/api/rooms/${roomId}/refresh`, { method: "POST" }),
 
+  audience: (roomId: number) =>
+    request<AudienceInfo>(`/api/rooms/${roomId}/audience`),
+
   send: (roomId: number, text: string) =>
-    request<{ ok: boolean }>("/api/send", {
+    request<{ ok: boolean; chunks: number }>("/api/send", {
       method: "POST",
       body: JSON.stringify({ room_id: roomId, text }),
     }),

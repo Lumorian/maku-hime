@@ -1,0 +1,388 @@
+/* 右侧「房间观众」栏：对齐 B 站官方直播间的在线榜 */
+.audience-panel {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+}
+
+.audience-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 12px 6px 14px;
+}
+
+.audience-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.audience-title > svg {
+  flex: none;
+  color: var(--text-3);
+}
+
+.audience-total {
+  color: var(--text-3);
+  font-size: 11.5px;
+  font-weight: 400;
+  font-family: var(--mono);
+}
+
+.audience-refresh {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-3);
+}
+
+.audience-refresh:hover:enabled {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.audience-refresh:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.is-spinning {
+  animation: audience-spin 0.9s linear infinite;
+}
+
+@keyframes audience-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.audience-board {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 14px 6px;
+}
+
+.audience-tab {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.audience-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
+.audience-sort:hover:enabled {
+  color: var(--text-2);
+}
+
+.audience-sort:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.audience-tip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0 14px 8px;
+  color: var(--text-3);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.audience-tip > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audience-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 2px 6px 6px;
+  list-style: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.audience-list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.audience-list::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 6px;
+}
+
+.audience-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 5px 6px;
+  border-radius: 4px;
+}
+
+.audience-row:hover {
+  background: var(--row-hover);
+}
+
+.audience-rank {
+  flex: none;
+  width: 15px;
+  text-align: center;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.audience-rank.is-top {
+  color: var(--text-2);
+  font-weight: 600;
+}
+
+.audience-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  overflow: hidden;
+  border-radius: 50%;
+  background: var(--panel-3);
+  color: var(--text-2);
+  font-size: 10px;
+}
+
+.audience-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.audience-person {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+.audience-name-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.audience-name {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 舰长 / 提督 / 总督：语义色只做一层很淡的底色和细边 */
+.audience-guard {
+  flex: none;
+  padding: 1px 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  font-size: 9.5px;
+  line-height: 1.3;
+  font-weight: 500;
+}
+
+.audience-guard.guard-1 {
+  border-color: rgba(217, 164, 65, 0.35);
+  background: rgba(217, 164, 65, 0.1);
+  color: #d9a441;
+}
+
+.audience-guard.guard-2 {
+  border-color: rgba(224, 122, 95, 0.35);
+  background: rgba(224, 122, 95, 0.1);
+  color: #dd8c73;
+}
+
+.audience-guard.guard-3 {
+  border-color: rgba(106, 159, 212, 0.35);
+  background: rgba(106, 159, 212, 0.1);
+  color: #7fa9d1;
+}
+
+.audience-wealth {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 3px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 1;
+}
+
+.audience-medal {
+  flex: none;
+  max-width: 88px;
+  overflow: hidden;
+  padding: 2.5px 5px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 1;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audience-score {
+  flex: none;
+  min-width: 24px;
+  text-align: right;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.audience-skeleton-name,
+.audience-skeleton-score {
+  height: 8px;
+  border-radius: 4px;
+  background: var(--panel-3);
+  opacity: 0.7;
+}
+
+.audience-skeleton-name {
+  flex: 1;
+  max-width: 92px;
+}
+
+.audience-skeleton-score {
+  width: 22px;
+  margin-left: auto;
+}
+
+.audience-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 10px 8px;
+  padding: 6px 9px;
+  border: 1px solid rgba(255, 95, 109, 0.3);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 95, 109, 0.08);
+  color: var(--danger);
+  font-size: 10.5px;
+}
+
+.audience-error > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.audience-error > button {
+  flex: none;
+  padding: 2px 7px;
+  border: 1px solid rgba(255, 95, 109, 0.35);
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font-size: 10.5px;
+}
+
+.audience-error > button:hover:enabled {
+  background: rgba(255, 95, 109, 0.12);
+}
+
+.audience-error > button:disabled {
+  opacity: 0.55;
+}
+
+.audience-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 0;
+  padding: 20px 14px;
+  color: var(--text-3);
+  text-align: center;
+}
+
+.audience-empty > svg {
+  opacity: 0.45;
+  margin-bottom: 2px;
+}
+
+.audience-empty > p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.audience-empty > span {
+  font-size: 10.5px;
+}
+
+.audience-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--border);
+  color: var(--text-3);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}

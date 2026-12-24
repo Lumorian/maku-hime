@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { Emoticon, EmoticonPackage } from "../types";
+import { liveTextPackages } from "../emotes";
 import { cn, emoteImageUrl } from "../util";
 
 interface EmoticonPickerProps {
   roomId: number;
-  /** 大表情（带 emoticon_unique）：点一下直接发出去 */
+  /** 旧的大表情直发入口；过滤后只保留文本表情，保留它兼容现有调用方 */
   onPick: (emoticon: Emoticon) => void | Promise<void>;
-  /** 文本表情（小黄脸 / 颜文字 / 热词）：塞进输入框，可以连着插好几个再一起发 */
+  /** 经典小黄脸文本：塞进输入框，可以连着插好几个再一起发 */
   onInsert: (text: string) => void;
   onClose: () => void;
 }
@@ -15,10 +16,9 @@ interface EmoticonPickerProps {
 /**
  * 表情面板：第一个页签是「全部」，后面按表情包分页签。
  *
- * 表情来自两个接口：直播表情（通用表情 / 粉丝团，带 emoticon_unique）和评论区表情
- * （小黄脸、颜文字、热词，只有文本）。点法跟官方一致——
- * - 带标识的（大表情）点一下直接发；
- * - 只有文本的（小黄脸这类）填进输入框，方便一次插入好几个发一条。
+ * 只展示 B 站直播间真正会展开的经典小黄脸：通用表情/粉丝团走 `dm_type=1`，
+ * 第三方客户端会被 `10203` 拒绝；tv_、热词、IP 联动、装扮包发出去只会显示
+ * 方括号文字。过滤逻辑见 `emotes.ts` 的 `liveTextPackages`。
  */
 export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPickerProps) {
   const [packages, setPackages] = useState<EmoticonPackage[] | null>(null);
@@ -34,7 +34,7 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
       .emoticons(roomId)
       .then((list) => {
         if (stopped) return;
-        setPackages(list);
+        setPackages(liveTextPackages(list));
         setActive(0);
       })
       .catch((cause: unknown) => {
@@ -73,9 +73,10 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
     tab?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, []);
 
-  /** 第一个页签：把所有包摊平去重，跟 B 站面板的「全部表情」一致。 */
+  /** 只有一个包时不用再放一个内容相同的「全部」页签。 */
   const tabs = useMemo(() => {
     if (!packages || packages.length === 0) return [];
+    if (packages.length === 1) return packages;
     const seen = new Set<string>();
     const all: Emoticon[] = [];
     for (const pack of packages) {
@@ -143,7 +144,7 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
       {error && <p className="emoticon-hint is-error">{error}</p>}
 
       {packages && packages.length === 0 && !error && (
-        <p className="emoticon-hint">这个账号没有可用表情</p>
+        <p className="emoticon-hint">没有可发送到直播间的经典小黄脸表情</p>
       )}
 
       {tabs.length > 0 && (
@@ -199,8 +200,9 @@ export function EmoticonPicker({ roomId, onPick, onInsert, onClose }: EmoticonPi
           </div>
 
           <p className="emoticon-tip">
-            小黄脸这类表情点一下是插进输入框，可以连着插好几个一起发；大表情点一下直接发送。
-            装扮包 / IP 联动包这类表情 B 站不会在直播间展开成图，幕姬里照常显示。
+            只显示 B 站直播表情面板白名单内、且服务端下发了图片的文本表情。
+            `tv_`、热词、IP 联动/装扮包、评论区专属的 `[福]` / `[兔年]` 等已隐藏；
+            点一下插入输入框，可以连着插好几个一起发。
           </p>
         </>
       )}

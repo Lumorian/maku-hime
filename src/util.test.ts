@@ -1,5 +1,9 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
 import {
+  CHAT_RAW_MAX,
+  CHAT_TOTAL_MAX,
+  chatLength,
+  chatWithinTotal,
   emoteImageUrl,
   eventSummary,
   formatCount,
@@ -7,6 +11,7 @@ import {
   guardClass,
   liveBadge,
   onlineLabel,
+  planChatBatches,
   safeImageUrl,
   splitChatText,
   timeAgo,
@@ -152,6 +157,12 @@ describe("safeImageUrl", () => {
   });
 
   it("挡掉 javascript: / file: / svg 等危险地址", () => {
+    expect(safeImageUrl("//i0.hdslb.com/bfs/live/a.jpg")).toBe(
+      "https://i0.hdslb.com/bfs/live/a.jpg",
+    );
+    expect(safeImageUrl("http://i0.hdslb.com/bfs/live/a.jpg")).toBe(
+      "http://i0.hdslb.com/bfs/live/a.jpg",
+    );
     expect(safeImageUrl("javascript:alert(1)")).toBeUndefined();
     expect(safeImageUrl(" java\nscript:alert(1)")).toBeUndefined();
     expect(safeImageUrl("file:///etc/passwd")).toBeUndefined();
@@ -180,6 +191,26 @@ describe("splitChatText", () => {
     expect(segments[0]).toEqual({ kind: "text", value: "哈哈" });
     expect(segments[1].kind).toBe("emote");
     expect(segments[2]).toEqual({ kind: "text", value: "再见" });
+  });
+
+  it("普通正文里的单字不会被当成表情", () => {
+    const segments = splitChatText("你好啊", [], { "啊": emote("啊") });
+    expect(segments).toEqual([{ kind: "text", value: "你好啊" }]);
+  });
+
+  it("只认完整的方括号标记，普通文字里夹着的单字不渲染", () => {
+    const segments = splitChatText("你好啊[滑稽]", [], {
+      "啊": emote("啊"),
+      "[滑稽]": emote("[滑稽]"),
+    });
+    expect(segments).toHaveLength(2);
+    expect(segments[0]).toEqual({ kind: "text", value: "你好啊" });
+    expect(segments[1].kind).toBe("emote");
+  });
+
+  it("服务端 emots 里的非方括号键也不渲染", () => {
+    const segments = splitChatText("冲鸭", [{ ...emote("冲鸭"), url: "https://i0.hdslb.com/e.png" }]);
+    expect(segments).toEqual([{ kind: "text", value: "冲鸭" }]);
   });
 
   it("长标记优先匹配，不会被短标记吃掉前缀", () => {
@@ -241,5 +272,36 @@ describe("splitChatText 与本地表情目录", () => {
     expect(emoteImageUrl("https://i0.hdslb.com/bfs/emote/aadaca.png")).toBe(
       "https://i0.hdslb.com/bfs/emote/aadaca.png",
     );
+  });
+});
+
+describe("长弹幕分批", () => {
+  it("短文本保持一条", () => {
+    expect(planChatBatches("你好", 20)).toEqual(["你好"]);
+    expect(planChatBatches("   ", 20)).toEqual([]);
+  });
+
+  it("长文本按 20 字切成多条", () => {
+    const batches = planChatBatches("字".repeat(45), 20);
+    expect(batches).toHaveLength(3);
+    expect(batches.map((batch) => batch.length)).toEqual([20, 20, 5]);
+    expect(batches.join("")).toBe("字".repeat(45));
+  });
+
+  it("表情链不会拆开标记，也遵守原始字符上限", () => {
+    const text = "[滑稽]".repeat(14);
+    const batches = planChatBatches(text, 20);
+    expect(batches.length).toBeGreaterThanOrEqual(2);
+    expect(batches.join("")).toBe(text);
+    for (const batch of batches) {
+      expect(chatLength(batch)).toBeLessThanOrEqual(20);
+      expect(batch.length).toBeLessThanOrEqual(CHAT_RAW_MAX);
+      expect(batch.split("[").length).toBe(batch.split("]").length);
+    }
+  });
+
+  it("整段输入有总上限", () => {
+    expect(chatWithinTotal("字".repeat(CHAT_TOTAL_MAX))).toBe(true);
+    expect(chatWithinTotal("字".repeat(CHAT_TOTAL_MAX + 1))).toBe(false);
   });
 });

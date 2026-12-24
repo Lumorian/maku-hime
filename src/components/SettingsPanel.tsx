@@ -309,6 +309,9 @@ export function SettingsPanel({
               onChange={(value) => setTts({ read_super_chat: value })}
             />
           </Row>
+          <Row label="朗读进房">
+            <Switch value={config.tts.read_enter} onChange={(value) => setTts({ read_enter: value })} />
+          </Row>
           <Row label={`单条最多 ${config.tts.max_chars} 字`}>
             <input
               type="range"
@@ -334,15 +337,18 @@ export function SettingsPanel({
               onChange={(event) => setSend({ color: parseInt(event.target.value.slice(1), 16) })}
             />
           </Row>
-          <Row label={`最多 ${config.send.max_length} 字`}>
+          <Row label={`每条最多 ${config.send.max_length} 字`}>
             <input
               type="range"
-              min={10}
-              max={40}
+              min={1}
+              max={20}
               value={config.send.max_length}
               onChange={(event) => setSend({ max_length: Number(event.target.value) })}
             />
           </Row>
+          <p className="field-help">
+            超过这个字数的输入不会报错，而是按 B 站频率限制自动拆成多条发送（每条最多 20 字）。
+          </p>
         </Section>
 
         <Section title="数据">

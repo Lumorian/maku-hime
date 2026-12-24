@@ -15,27 +15,11 @@ vi.mock("../api", async () => {
 const packages = [
   {
     id: 1,
-    name: "官方表情",
-    kind: 1,
-    emoticons: [
-      {
-        id: 11,
-        unique_name: "official_11",
-        text: "[笑]",
-        url: "https://i0.hdslb.com/a.png",
-        width: 20,
-        height: 20,
-        perm: 0,
-      },
-    ],
-  },
-  {
-    id: 3,
     name: "小黄脸",
     kind: 100,
     emoticons: [
       {
-        id: 31,
+        id: 27,
         unique_name: "",
         text: "[滑稽]",
         url: "https://i0.hdslb.com/c.png",
@@ -43,21 +27,64 @@ const packages = [
         height: 0,
         perm: 0,
       },
+      {
+        id: 26,
+        unique_name: "",
+        text: "[doge]",
+        url: "https://i0.hdslb.com/d.png",
+        width: 0,
+        height: 0,
+        perm: 0,
+      },
+      {
+        id: 26,
+        unique_name: "",
+        text: "[doge2]",
+        url: "https://i0.hdslb.com/d2.png",
+        width: 0,
+        height: 0,
+        perm: 0,
+      },
+      {
+        id: 3,
+        unique_name: "",
+        text: "[喜欢]",
+        url: "https://i0.hdslb.com/e.png",
+        width: 0,
+        height: 0,
+        perm: 0,
+      },
+    ],
+  },
+  {
+    id: 1,
+    name: "通用表情",
+    kind: 1,
+    emoticons: [
+      {
+        id: 331,
+        unique_name: "official_331",
+        text: "啊",
+        url: "https://i0.hdslb.com/a.png",
+        width: 200,
+        height: 60,
+        perm: 1,
+      },
     ],
   },
   {
     id: 2,
-    name: "粉丝牌",
-    kind: 2,
+    name: "tv_小电视",
+    kind: 100,
     emoticons: [
       {
-        id: 21,
-        unique_name: "room_21",
-        text: "[妙啊]",
+        id: 100,
+        unique_name: "",
+        text: "[tv_doge]",
         url: "https://i0.hdslb.com/b.png",
-        width: 60,
-        height: 60,
-        perm: 1,
+        width: 0,
+        height: 0,
+        perm: 0,
       },
     ],
   },
@@ -69,43 +96,25 @@ describe("EmoticonPicker", () => {
     emoticons.mockResolvedValue(packages);
   });
 
-  it("按表情包分页签展示表情", async () => {
+  it("只展示直播间会展开的经典小黄脸", async () => {
     await act(async () => {
       render(<EmoticonPicker roomId={7734200} onPick={() => {}} onInsert={() => {}} onClose={() => {}} />);
     });
 
-    expect(await screen.findByRole("tab", { name: "官方表情" })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "粉丝牌" })).toBeInTheDocument();
-    expect(screen.getByTitle("[笑]（点击直接发送）")).toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "小黄脸" })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "通用表情" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "tv_小电视" })).not.toBeInTheDocument();
+    expect(screen.getByTitle("[滑稽]（点击插入输入框）")).toBeInTheDocument();
+    expect(screen.getByTitle("[doge2]（点击插入输入框）")).toBeInTheDocument();
+    // 评论区面板有、直播间面板没有的旧表情也要去掉
+    expect(screen.queryByTitle("[doge]（点击插入输入框）")).not.toBeInTheDocument();
+    expect(screen.queryByTitle("[喜欢]（点击插入输入框）")).not.toBeInTheDocument();
+    // 动态大表情、tv_ 包都不展示
+    expect(screen.queryByTitle("啊（点击插入输入框）")).not.toBeInTheDocument();
+    expect(screen.queryByTitle("[tv_doge]（点击插入输入框）")).not.toBeInTheDocument();
   });
 
-  it("「全部」页签把各包表情摊平去重", async () => {
-    await act(async () => {
-      render(<EmoticonPicker roomId={7734200} onPick={() => {}} onInsert={() => {}} onClose={() => {}} />);
-    });
-
-    const all = await screen.findByRole("tab", { name: "全部" });
-    expect(all).toHaveAttribute("aria-selected", "true");
-    // 两个包里的表情都要出现在「全部」里
-    expect(screen.getByTitle("[笑]（点击直接发送）")).toBeInTheDocument();
-    expect(screen.getByTitle("[妙啊]（点击直接发送）")).toBeInTheDocument();
-  });
-
-  it("点表情直接把它交给发送逻辑", async () => {
-    const onPick = vi.fn();
-    await act(async () => {
-      render(<EmoticonPicker roomId={7734200} onPick={onPick} onInsert={() => {}} onClose={() => {}} />);
-    });
-
-    await act(async () => {
-      fireEvent.click(await screen.findByTitle("[笑]（点击直接发送）"));
-    });
-
-    expect(onPick).toHaveBeenCalledTimes(1);
-    expect(onPick.mock.calls[0][0].unique_name).toBe("official_11");
-  });
-
-  it("只有文本的表情插进输入框，不直接发送", async () => {
+  it("点击文本表情插进输入框，不直接发送", async () => {
     const onPick = vi.fn();
     const onInsert = vi.fn();
     await act(async () => {
@@ -127,25 +136,14 @@ describe("EmoticonPicker", () => {
     expect(onPick).not.toHaveBeenCalled();
   });
 
-  it("页签行用滚轮横向滚动，不再被原生滚动条盖住", async () => {
+  it("没有可发送的经典小黄脸时给出提示", async () => {
+    emoticons.mockResolvedValue([packages[1], packages[2]]);
     await act(async () => {
       render(<EmoticonPicker roomId={7734200} onPick={() => {}} onInsert={() => {}} onClose={() => {}} />);
     });
 
-    const row = await screen.findByRole("tablist");
-    // jsdom 不做布局：手动造出「内容比可视区宽」的状态
-    Object.defineProperty(row, "scrollWidth", { configurable: true, value: 400 });
-    Object.defineProperty(row, "clientWidth", { configurable: true, value: 380 });
-    (row as HTMLElement).scrollLeft = 0;
-
-    const wheel = new WheelEvent("wheel", { deltaY: 120, cancelable: true, bubbles: true });
-    await act(async () => {
-      row.dispatchEvent(wheel);
-    });
-
-    expect((row as HTMLElement).scrollLeft).toBe(120);
-    // preventDefault 生效说明挂的是非 passive 监听，滚轮不会顺带滚走弹幕墙
-    expect(wheel.defaultPrevented).toBe(true);
+    expect(await screen.findByText("没有可发送到直播间的经典小黄脸表情")).toBeInTheDocument();
+    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
   });
 
   it("加载失败时给出原因而不是空白面板", async () => {

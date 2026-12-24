@@ -10,7 +10,7 @@ function base({ size = 16, ...props }: IconProps) {
     viewBox: "0 0 24 24",
     fill: "none",
     stroke: "currentColor",
-    strokeWidth: 1.8,
+    strokeWidth: 1.5,
     strokeLinecap: "round" as const,
     strokeLinejoin: "round" as const,
     ...props,
@@ -35,6 +35,14 @@ export const IconHistory = (props: IconProps) => (
     <path d="M3 12a9 9 0 1 0 3-6.7" />
     <path d="M3 4v4h4" />
     <path d="M12 8v4l3 2" />
+  </svg>
+);
+
+export const IconUsers = (props: IconProps) => (
+  <svg {...base(props)}>
+    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+    <circle cx="9" cy="7" r="4" />
+    <path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75" />
   </svg>
 );
 
@@ -159,13 +167,13 @@ export const IconSearch = (props: IconProps) => (
 );
 
 /**
- * 品牌标记：舞台幕帘的垂幔读作小写 m（= maku-hime = 幕），
- * 右侧三道横线是飞过的弹幕，右上角的四角星是「姬」。
+ * 品牌标记：**巾**——「幕」的语义底部，一块垂着的布。方框是布面，中间的竖笔
+ * 既是布褶，也是「巾」的竖笔，并穿出布的下沿（这是它区别于「中」的那一笔）。
  *
- * 图形来自 `docs/logo/maku-hime-logo.png`，经 `scripts/gen-icons.py`
- * 裁成透明圆角的 256px 位图（`src/assets/logo.png`）。
- * 渐变底本身不可着色，所以这里用 <img> 而不是内联 SVG：
- * 缩放由位图分辨率兜底（256px 够撑到 4× 屏的 64px 显示）。
+ * 母版是 `docs/logo/mark.svg`（1024，透明圆角，樱花粉底 + 纸白标），
+ * `scripts/gen-icons.py` 按光学尺寸渲染出 `src/assets/logo.png`：28px 显示用的是
+ * 加粗过的小尺寸笔画，不是把 1024 硬缩下来。
+ * 图形是单色两层，这里用 <img> 走浏览器缓存；要换色请改母版 SVG 再重跑脚本。
  */
 export const Logo = ({ size = 28 }: { size?: number }) => (
   <img

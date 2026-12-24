@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { api } from "../api";
 import { useStore } from "../store";
@@ -16,22 +16,48 @@ export function LoginModal({ onClose }: LoginModalProps) {
   const [key, setKey] = useState<string | null>(null);
   const [poll, setPoll] = useState<QrPoll | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const alive = useRef(true);
+  const autoRefreshTimer = useRef<number | null>(null);
 
-  const refresh = async () => {
+  // 二维码过期后自动换一张新的，不再让用户手动点「刷新」
+  const refresh = useCallback(async () => {
+    if (!alive.current) return;
+    // 手动刷新 / 自动刷新只保留一个，避免连点或定时器叠加生成两张码
+    if (autoRefreshTimer.current != null) {
+      window.clearTimeout(autoRefreshTimer.current);
+      autoRefreshTimer.current = null;
+    }
+    setRefreshing(true);
     setError(null);
     setPoll(null);
     try {
       const session = await api.qrCode();
+      if (!alive.current) return;
       setKey(session.qrcode_key);
       setQrUrl(session.url);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "生成二维码失败");
+      if (alive.current) {
+        setError(err instanceof Error ? err.message : "生成二维码失败");
+      }
+    } finally {
+      if (alive.current) setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    void refresh();
-  }, []);
+    alive.current = true;
+    // 放到下一个宏任务里再取，避免在 effect 里同步 setState 触发级联渲染
+    const kickoff = window.setTimeout(() => void refresh(), 0);
+    return () => {
+      alive.current = false;
+      window.clearTimeout(kickoff);
+      if (autoRefreshTimer.current != null) {
+        window.clearTimeout(autoRefreshTimer.current);
+        autoRefreshTimer.current = null;
+      }
+    };
+  }, [refresh]);
 
   useEffect(() => {
     if (!qrUrl || !canvasRef.current) return;
@@ -59,6 +85,11 @@ export function LoginModal({ onClose }: LoginModalProps) {
         if (result.status === "expired") {
           stopped = true;
           window.clearInterval(timer);
+          // 等一小会儿让用户看到「已过期」，然后自动换一张新码继续轮询
+          autoRefreshTimer.current = window.setTimeout(() => {
+            autoRefreshTimer.current = null;
+            if (alive.current) void refresh();
+          }, 900);
         }
       } catch (err) {
         if (!stopped) setError(err instanceof Error ? err.message : "轮询失败");
@@ -68,7 +99,7 @@ export function LoginModal({ onClose }: LoginModalProps) {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [key, onClose, toast]);
+  }, [key, onClose, refresh, toast]);
 
   const statusText: Record<string, string> = {
     pending: "用 B 站手机客户端扫码",
@@ -95,7 +126,11 @@ export function LoginModal({ onClose }: LoginModalProps) {
           )}
         </div>
         <p className="qr-status">
-          {poll ? statusText[poll.status] ?? poll.message : "正在获取二维码…"}
+          {refreshing
+            ? "正在刷新二维码…"
+            : poll
+              ? statusText[poll.status] ?? poll.message
+              : "正在获取二维码…"}
         </p>
         {(poll?.status === "expired" || error) && (
           <button type="button" className="primary" onClick={() => void refresh()}>

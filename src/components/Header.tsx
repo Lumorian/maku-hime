@@ -4,10 +4,12 @@ import { useStore } from "../store";
 import type { RoomState, Snapshot } from "../types";
 import type { Emoticon } from "../types";
 import {
-  CHAT_RAW_MAX,
-  chatFits,
+  CHAT_TOTAL_MAX,
+  CHAT_TOTAL_RAW_MAX,
   chatLength,
+  chatWithinTotal,
   clipChat,
+  planChatBatches,
   cn,
   formatCount,
   liveBadge,
@@ -102,20 +104,6 @@ export function RoomHeader({
         <span className={cn("conn", room.connected ? "is-on" : "is-off")}>{connection}</span>
       </div>
 
-      <div className="room-meta">
-        <span title="主播">{room.uname || "未知主播"}</span>
-        <span title="分区">
-          {room.parent_area ? `${room.parent_area} · ${room.area}` : room.area || "—"}
-        </span>
-        <span title="人气值（热度）">人气 {formatCount(room.popularity)}</span>
-        <span title="粉丝数">粉丝 {formatCount(room.attention)}</span>
-        {room.online != null && (
-          <span title="高能榜在线人数">在线 {room.online_text || formatCount(room.online)}</span>
-        )}
-        <span title="本房间收到的事件数">{room.message_count} 条</span>
-        <span title="最近一条弹幕时间">最近 {timeAgo(room.last_event_at)}</span>
-      </div>
-
       <div className="header-actions">
         {snapshot?.login.logged_in && snapshot.login.uid === room.uid && (
           <button
@@ -158,9 +146,23 @@ export function RoomHeader({
         </button>
       </div>
 
+      <div className="room-meta">
+        <span title="主播">{room.uname || "未知主播"}</span>
+        <span title="分区">
+          {room.parent_area ? `${room.parent_area} · ${room.area}` : room.area || "—"}
+        </span>
+        <span title="人气值（热度）">人气 {formatCount(room.popularity)}</span>
+        <span title="粉丝数">粉丝 {formatCount(room.attention)}</span>
+        {room.online != null && (
+          <span title="高能榜在线人数">在线 {room.online_text || formatCount(room.online)}</span>
+        )}
+        <span title="本房间收到的事件数">{room.message_count} 条</span>
+        <span title="最近一条弹幕时间">最近 {timeAgo(room.last_event_at)}</span>
+      </div>
+
       {snapshot?.config.overlay.click_through && (
         <div className="header-hint">
-          悬浮窗已锁定（点击穿透），需要拖动或直接发弹幕时
+          悬浮窗已锁定，点击会穿透到下层
           <button type="button" className="hint-link" onClick={onUnlockOverlay}>
             <IconUnlock size={12} />
             解锁悬浮窗
@@ -169,7 +171,7 @@ export function RoomHeader({
       )}
 
       {snapshot?.login.logged_in === false && (
-        <div className="header-hint">只看弹幕不需要登录；想发弹幕请先在左下角扫码登录。</div>
+        <div className="header-hint">只看弹幕不需要登录；想发弹幕请先在左下角扫码登录</div>
       )}
     </header>
   );
@@ -188,21 +190,31 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // maxLength 是 B 站的「显示长度」（表情算 1 个字），不是原始字符数：
-  // [滑稽][滑稽][滑稽] 是 3 个字，不是 18 个。
-  const maxLength = snapshot?.config.send.max_length ?? 20;
+  // maxLength 是「每条」弹幕的显示长度（表情算 1 个字），不是整段输入的
+  // 上限：超出的部分由服务端按 B 站频率逐条发出。
+  const chunkSize = Math.min(snapshot?.config.send.max_length ?? 20, 20);
   const loggedIn = snapshot?.login.logged_in ?? false;
-  const overLimit = !chatFits(text, maxLength);
-  const disabled = !room || !loggedIn || sending || overLimit;
-  const remaining = maxLength - chatLength(text);
+  const units = chatLength(text);
+  const batches = planChatBatches(text, chunkSize);
+  const overLimit = !chatWithinTotal(text);
+  // 超字数时只禁用「发送」，绝不能禁用输入框：
+  // 一旦输入框 disabled，退格键就收不到事件，用户会被卡死在超限状态里。
+  const inputDisabled = !room || !loggedIn || sending;
+  const sendDisabled = inputDisabled || overLimit;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!room || !text.trim() || sending) return;
+    if (!room || !text.trim() || sending || overLimit) return;
     setSending(true);
     try {
-      await api.send(room.room_id, text.trim());
+      const result = await api.send(room.room_id, text.trim());
       setText("");
+      if ((result.chunks ?? 1) > 1) {
+        toast(
+          "info",
+          `已拆成 ${result.chunks} 条，按 B 站频率逐条发送（约 ${result.chunks * 6} 秒发完）`,
+        );
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : "发送失败";
       toast("error", message);
@@ -228,7 +240,11 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
     const start = input?.selectionStart ?? text.length;
     const end = input?.selectionEnd ?? start;
     // 按显示长度截断，且不把表情标记拆成半截
-    const next = clipChat(`${text.slice(0, start)}${value}${text.slice(end)}`, maxLength);
+    const next = clipChat(
+      `${text.slice(0, start)}${value}${text.slice(end)}`,
+      CHAT_TOTAL_MAX,
+      CHAT_TOTAL_RAW_MAX,
+    );
     const caret = Math.min(start + value.length, next.length);
     setText(next);
     requestAnimationFrame(() => {
@@ -253,26 +269,33 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           ref={inputRef}
           value={text}
           onChange={(event) => setText(event.target.value)}
-          // 原始字符上限放给 B 站（表情算 1 个字，但原始字符照样占位），
-          // 真正卡人的是 chatLength 的 20 个字
-          maxLength={CHAT_RAW_MAX}
+          // 单条上限交给服务端分批；这里只拦整段输入的合理上限
+          maxLength={CHAT_TOTAL_RAW_MAX}
           placeholder={
             !room
               ? "先订阅一个直播间"
               : loggedIn
-                ? "说点什么…（回车发送）"
+                ? "输入弹幕，回车发送"
                 : "扫码登录后才能发弹幕"
           }
-          disabled={disabled || !loggedIn}
+          disabled={inputDisabled}
           aria-label="弹幕输入框"
+          title={
+            overLimit
+              ? `一次最多发送 ${CHAT_TOTAL_MAX} 个字，当前 ${units} 个字`
+              : batches.length > 1
+                ? `将自动拆成 ${batches.length} 条发送（每条最多 ${chunkSize} 字）`
+                : undefined
+          }
         />
         <span
           className={cn(
             "composer-counter",
-            (remaining < 0 || text.length > CHAT_RAW_MAX) && "is-over",
+            (overLimit || text.length > CHAT_TOTAL_RAW_MAX) && "is-over",
           )}
+          aria-live="polite"
         >
-          {chatLength(text)}/{maxLength}
+          {batches.length > 1 ? `${units} 字 · ${batches.length} 条` : `${units}/${chunkSize}`}
         </span>
         {loggedIn && room && (
           <button
@@ -287,7 +310,7 @@ export function Composer({ room, snapshot, onLogin }: ComposerProps) {
           </button>
         )}
         {loggedIn ? (
-          <button type="submit" disabled={disabled || !text.trim()}>
+          <button type="submit" disabled={sendDisabled || !text.trim()}>
             <IconSend size={15} />
             发送
           </button>

@@ -105,6 +105,17 @@ describe("RoomSettingsPanel", () => {
     expect(saveRoomSettings).not.toHaveBeenCalled();
   });
 
+  it("协议相对的封面地址会补成 https 再预览", async () => {
+    roomSettings.mockResolvedValue({
+      ...settings,
+      cover: "//i0.hdslb.com/bfs/live/a.jpg",
+    });
+    await renderPanel();
+
+    const image = await screen.findByAltText("直播间封面预览");
+    expect(image).toHaveAttribute("src", "https://i0.hdslb.com/bfs/live/a.jpg");
+  });
+
   it("把封面审核状态显示清楚", async () => {
     roomSettings.mockResolvedValue({
       ...settings,

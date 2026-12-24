@@ -78,10 +78,14 @@ export type ChatSegment =
  * 客户端自己替换成图。但对照表只覆盖 B 站服务端展开过的表情：装扮包、IP 联动包、
  * 部分较新的小黄脸它都不展开（`[doge_金箍]`、`[tv_坏笑]`…），这时候
  * 直播间里只剩一串文字。`catalog` 是本客户端自己从表情面板建的目录，
- * 用来补上对照表里缺的那部分。
+ * 只放直播间会展开的经典小黄脸（见 `emotes.ts`），用来补上对照表里缺的那部分。
  *
- * 匹配时长的标记优先，避免 `[doge]` 把 `[doge_金箍]` 的前缀吃掉。
+ * 只认完整的 `[表情]` 标记：B 站的表情文本一定带方括号，不能把普通正文里的
+ * 单字（比如「你好啊」里的「啊」）当成表情。匹配时长的标记优先，避免
+ * `[doge]` 把 `[doge_金箍]` 的前缀吃掉。
  */
+const EMOTE_ONLY = /^\[[^[\]]{1,30}\]$/;
+
 export function splitChatText(
   text: string,
   emots: ChatEmoticon[] | null | undefined,
@@ -90,11 +94,13 @@ export function splitChatText(
   const byText = new Map<string, ChatEmoticon>();
   for (const emote of emots ?? []) {
     if (!emote?.text || byText.has(emote.text)) continue;
+    if (!EMOTE_ONLY.test(emote.text)) continue;
     if (!emoteImageUrl(emote.url)) continue;
     byText.set(emote.text, emote);
   }
   for (const [key, emote] of Object.entries(catalog ?? {})) {
     if (byText.has(key)) continue;
+    if (!EMOTE_ONLY.test(key)) continue;
     if (!emoteImageUrl(emote.url)) continue;
     byText.set(key, emote);
   }
@@ -182,8 +188,11 @@ export function safeImageUrl(raw: string | null | undefined): string | undefined
   if (cleaned.toLowerCase().startsWith("data:")) {
     return SAFE_DATA_IMAGE.test(cleaned) ? cleaned : undefined;
   }
+  // 协议相对地址（//i0.hdslb.com/...）不能按本地源解析，否则会变成
+  // http://127.0.0.1//i0.hdslb.com 这种 404；B 站图片一律走 https。
+  const absolute = cleaned.startsWith("//") ? `https:${cleaned}` : cleaned;
   try {
-    const url = new URL(cleaned, window.location.origin);
+    const url = new URL(absolute, window.location.origin);
     if (url.protocol === "http:" || url.protocol === "https:") return url.href;
   } catch {
     return undefined;
@@ -208,6 +217,60 @@ export const CHAT_RAW_MAX = 54;
  */
 export function chatLength(text: string): number {
   return text.replace(EMOTE_TOKEN, "x").length;
+}
+
+/**
+ * 一次输入最多拆成这么多条弹幕（防止把一整本书粘进来刷屏）。
+ * 与后端 `sender::CHAT_TOTAL_MAX` 保持一致。
+ */
+export const CHAT_TOTAL_MAX = 2000;
+
+/** 整段输入的原始字符上限（表情标记也占字符）。 */
+export const CHAT_TOTAL_RAW_MAX = 8000;
+
+/** 整段输入是否在总上限内（单条上限由服务端分批处理）。 */
+export function chatWithinTotal(text: string): boolean {
+  const trimmed = text.trim();
+  return chatLength(trimmed) <= CHAT_TOTAL_MAX && trimmed.length <= CHAT_TOTAL_RAW_MAX;
+}
+
+/**
+ * 把长文本按「单条最多 maxUnits 个字 / rawMax 个字符」预演切成多条。
+ *
+ * 只用于输入框里提示「会分几条发」，真正发送时服务端还会按同一套规则再切一次。
+ * 切分不会把 `[表情]` 标记拆成半截。
+ */
+export function planChatBatches(
+  text: string,
+  maxUnits: number,
+  rawMax: number = CHAT_RAW_MAX,
+): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  const limit = Math.max(1, maxUnits);
+  const batches: string[] = [];
+  let current = "";
+  let units = 0;
+  let raw = 0;
+  let index = 0;
+  while (index < trimmed.length) {
+    EMOTE_TOKEN.lastIndex = index;
+    const match = EMOTE_TOKEN.exec(trimmed);
+    const isToken = match !== null && match.index === index;
+    const value = isToken ? match[0] : trimmed[index];
+    if (current && (units + 1 > limit || raw + value.length > rawMax)) {
+      batches.push(current);
+      current = "";
+      units = 0;
+      raw = 0;
+    }
+    current += value;
+    units += 1;
+    raw += value.length;
+    index += value.length;
+  }
+  if (current) batches.push(current);
+  return batches;
 }
 
 /**

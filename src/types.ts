@@ -131,6 +131,38 @@ export interface RoomState {
   error: string | null;
 }
 
+/** 观众榜里的粉丝勋章（颜色由 B 站下发）。 */
+export interface AudienceMedal {
+  name: string;
+  level: number;
+  guard_level: number;
+  color_start: number;
+  color_end: number;
+  color_border: number;
+  is_light: boolean;
+}
+
+/** 官方在线榜上的一位观众。 */
+export interface AudienceMember {
+  rank: number;
+  uid: number;
+  name: string;
+  face: string;
+  score: number;
+  guard_level: number;
+  wealth_level: number;
+  medal: AudienceMedal | null;
+}
+
+/** 当前直播间观众榜。 */
+export interface AudienceInfo {
+  online: number | null;
+  online_text: string;
+  members: AudienceMember[];
+  tips: string;
+  value_text: string;
+}
+
 export interface LoginState {
   logged_in: boolean;
   uid: number;
@@ -205,6 +237,8 @@ export interface TtsConfig {
   read_gift: boolean;
   read_guard: boolean;
   read_super_chat: boolean;
+  /** 是否播报「进入直播间」（关注 / 分享等变体不播） */
+  read_enter: boolean;
   min_super_chat_price: number;
   max_chars: number;
   max_queue: number;

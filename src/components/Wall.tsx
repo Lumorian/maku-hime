@@ -38,7 +38,7 @@ const WHEEL_ROWS = 3;
 /** 弹幕墙：官方 chat-history-panel 的排版，加上自动跟随与「N 条新弹幕」提示。 */
 export function Wall({ roomId, config, className, bare, showMeta, variant = "panel" }: WallProps) {
   const bili = variant === "bili";
-  // 本地表情目录：B 站没展开的表情标记（装扮 / IP 联动 / 部分新小黄脸）靠它换成图
+  // 本地表情目录：只收 B 站直播间会展开的经典小黄脸，作为 emots 缺失时的兜底
   const catalog = useEmoteCatalog(roomId);
   const events = useStore((state) => state.events[roomId] ?? EMPTY_EVENTS);
   const scrollRef = useRef<HTMLDivElement | null>(null);

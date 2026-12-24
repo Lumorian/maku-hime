@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, apiBase } from "./api";
+import { AudiencePanel } from "./components/AudiencePanel";
+import { BootScreen } from "./components/BootScreen";
 import { Composer, RoomHeader } from "./components/Header";
 import { HistoryPanel } from "./components/HistoryPanel";
 import { LivePanel } from "./components/LivePanel";
@@ -12,6 +14,7 @@ import { Wall } from "./components/Wall";
 import { useSocket } from "./hooks";
 import { useActiveRoom, useStore } from "./store";
 import type { AppConfig } from "./types";
+import { cn } from "./util";
 
 const isTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -126,42 +129,42 @@ export default function App() {
   }, [room, toast]);
 
   if (!snapshot) {
-    return (
-      <div className="boot">
-        <div>
-          <p>正在连接本地服务…</p>
-          <p style={{ fontSize: 12, color: "var(--text-3)" }}>
-            如果一直停在这里，请确认 maku-hime 服务已启动。
-          </p>
-        </div>
-      </div>
-    );
+    return <BootScreen />;
   }
 
   return (
     <div className="app">
       <Sidebar snapshot={snapshot} onLogin={() => setLoginOpen(true)} />
 
-      <main className="main">
-        <RoomHeader
-          room={room}
-          snapshot={snapshot}
-          onOpenHistory={() => setPanel(panel === "history" ? "none" : "history")}
-          onOpenSettings={() => setPanel(panel === "settings" ? "none" : "settings")}
-          onOpenOverlay={() => void toggleOverlay()}
-          onUnlockOverlay={() => void unlockOverlay()}
-          onOpenLive={() => setLiveOpen(true)}
-          onOpenRoomSettings={() => setRoomSettingsOpen(true)}
-          overlayEnabled={overlayEnabled}
-        />
+      <main className={room ? "main has-audience" : "main"}>
+        <div className="stage">
+          <RoomHeader
+            room={room}
+            snapshot={snapshot}
+            onOpenHistory={() => setPanel(panel === "history" ? "none" : "history")}
+            onOpenSettings={() => setPanel(panel === "settings" ? "none" : "settings")}
+            onOpenOverlay={() => void toggleOverlay()}
+            onUnlockOverlay={() => void unlockOverlay()}
+            onOpenLive={() => setLiveOpen(true)}
+            onOpenRoomSettings={() => setRoomSettingsOpen(true)}
+            overlayEnabled={overlayEnabled}
+          />
 
-        {room ? (
-          <Wall roomId={room.room_id} config={snapshot.config.ui} />
-        ) : (
-          <div className="empty-room">在左边添加一个直播间，开始收弹幕</div>
-        )}
+          {room ? (
+            <Wall roomId={room.room_id} config={snapshot.config.ui} />
+          ) : (
+            <div className="empty-room">
+              <div>
+                <strong>还没有选中的直播间</strong>
+                在左侧选择一个房间，或输入房间号订阅
+              </div>
+            </div>
+          )}
 
-        <Composer room={room} snapshot={snapshot} onLogin={() => setLoginOpen(true)} />
+          <Composer room={room} snapshot={snapshot} onLogin={() => setLoginOpen(true)} />
+        </div>
+
+        {room && <AudiencePanel key={room.room_id} room={room} />}
       </main>
 
       {panel === "settings" && (
@@ -193,8 +196,13 @@ export default function App() {
       )}
 
       <Toasts />
-      <div className={`conn-pill conn-${status}`}>
-        {status === "open" ? "● 已连接本地服务" : status === "connecting" ? "○ 连接中…" : "○ 连接已断开"}
+      <div className={cn("conn-pill", `conn-${status}`)}>
+        <span className="conn-dot" aria-hidden="true" />
+        {status === "open"
+          ? "已连接本地服务"
+          : status === "connecting"
+            ? "正在连接本地服务"
+            : "本地服务已断开"}
       </div>
     </div>
   );
