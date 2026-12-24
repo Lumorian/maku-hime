@@ -47,10 +47,19 @@ pub fn available() -> bool {
 }
 
 /// 找到属于本进程、指定标题的窗口。
+///
+/// 关闭后立刻重开时，niri 的窗口列表里可能同时残留旧窗口和刚创建的新窗口
+/// （同 pid、同标题）。必须选 id 最大的那个，否则会把旧窗口浮动化、
+/// 新窗口却留在平铺布局里——这正是「第二次打开变成普通窗口」的根因。
 pub fn window_for(pid: u32, title: &str) -> Option<WindowInfo> {
-    windows()?
+    newest_matching(windows()?, pid, title)
+}
+
+fn newest_matching(windows: Vec<WindowInfo>, pid: u32, title: &str) -> Option<WindowInfo> {
+    windows
         .into_iter()
-        .find(|window| window.pid == pid && window.title == title)
+        .filter(|window| window.pid == pid && window.title == title)
+        .max_by_key(|window| window.id)
 }
 
 pub fn window_by_id(id: u64) -> Option<WindowInfo> {
@@ -73,23 +82,41 @@ pub fn prepare(pid: u32, title: &str, x: i32, y: i32, width: u32, height: u32) -
         std::thread::sleep(Duration::from_millis(80));
     };
 
-    if !info.is_floating {
+    // 浮动化可能落在旧窗口上（窗口刚重建），或合成器尚未应用状态；
+    // 最多重试 3 轮，并在窗口 id 消失时重新找最新窗口。
+    let mut attempts = 0;
+    while !info.is_floating && attempts < 3 {
+        attempts += 1;
         if !float(info.id) {
-            tracing::warn!(id = info.id, "niri 浮动化请求失败");
-            return None;
+            tracing::warn!(id = info.id, attempt = attempts, "niri 浮动化请求失败");
         }
-        // 等合成器应用浮动状态，否则后续 resize/move 仍按平铺窗口处理
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(50));
-            info = window_by_id(info.id)?;
-            if info.is_floating {
-                break;
+            match window_by_id(info.id) {
+                Some(next) => {
+                    info = next;
+                    if info.is_floating {
+                        break;
+                    }
+                }
+                None => {
+                    // 旧窗口已销毁，换用最新映射的悬浮窗继续
+                    if let Some(next) = window_for(pid, title) {
+                        info = next;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
-        if !info.is_floating {
-            tracing::warn!(id = info.id, "niri 没有把窗口切到浮动布局");
-            return None;
-        }
+    }
+    if !info.is_floating {
+        tracing::warn!(
+            id = info.id,
+            attempt = attempts,
+            "niri 没有把窗口切到浮动布局"
+        );
+        return None;
     }
 
     let resized = resize(info.id, width, height);
@@ -266,4 +293,44 @@ fn socket_path() -> Option<PathBuf> {
                 .map(|name| name.starts_with("niri.") && name.ends_with(".sock"))
                 .unwrap_or(false)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OVERLAY_TITLE: &str = "maku-hime · 弹幕墙";
+
+    fn window(id: u64, pid: u32, title: &str) -> WindowInfo {
+        WindowInfo {
+            id,
+            pid,
+            title: title.to_string(),
+            is_floating: false,
+            positioned: false,
+            x: 0.0,
+            y: 0.0,
+            width: 0,
+            height: 0,
+        }
+    }
+
+    #[test]
+    fn picks_newest_overlay_window() {
+        let list = vec![
+            window(7, 42, OVERLAY_TITLE),
+            window(12, 42, OVERLAY_TITLE),
+            window(11, 42, OVERLAY_TITLE),
+            window(99, 43, OVERLAY_TITLE),
+            window(120, 42, "main"),
+        ];
+        let picked = newest_matching(list, 42, OVERLAY_TITLE).unwrap();
+        assert_eq!(picked.id, 12);
+    }
+
+    #[test]
+    fn returns_none_without_match() {
+        let list = vec![window(1, 42, "main"), window(2, 43, OVERLAY_TITLE)];
+        assert!(newest_matching(list, 42, OVERLAY_TITLE).is_none());
+    }
 }

@@ -11,7 +11,10 @@
 //! 规则：
 //! 1. 绑定在本机地址时，Host 必须是回环地址（解析后确实是 127.0.0.0/8 或 ::1）；
 //! 2. 带 Origin 的请求，Origin 必须是本机来源、Tauri 来源，或与 Host 同源（局域网部署）；
-//! 3. `Sec-Fetch-Site: cross-site` 一律拒绝（浏览器自己标注的跨站来源，比 Origin 更难伪造）；
+//! 3. `Sec-Fetch-Site: cross-site` 一律拒绝（浏览器自己标注的跨站来源，比 Origin 更难伪造），
+//!    **但桌面壳例外**：Tauri 窗口的页面是 `tauri://localhost`，WebKitGTK 把这个自定义
+//!    协议页面发出的请求一律标成 cross-site，所以先按 Origin 认壳放行——真正的网页
+//!    无法把自己的 Origin 伪造成 `tauri://localhost`，安全性不打折；
 //! 4. 没有 Origin 的请求放行（curl、OBS 的内部请求、非浏览器客户端不会伪造这个头）。
 //!
 //! 这一层只负责「谁在问」。**能不能办事**由 [crate::auth] 的访问令牌决定，两层都要过。
@@ -60,6 +63,20 @@ pub fn request_allowed(headers: &HeaderMap, local_only: bool) -> bool {
             return false;
         }
     }
+    let origin = headers
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok());
+    // 桌面壳优先放行：Tauri 窗口加载的是 tauri://localhost，而 WebKitGTK 会把这个
+    // 自定义协议页面发往 http://127.0.0.1 的**所有**请求标成 `Sec-Fetch-Site:
+    // cross-site`（自定义协议既不算同站也不算同源）。不先放行的话，桌面端连
+    // /api/health 都会被下面那条规则挡成 403，窗口就永远停在「正在连接本地服务…」。
+    // 网页无法伪造 Origin，所以这里按 Origin 认壳不损失任何安全性；
+    // Host 回环校验（DNS rebinding）已经在上一步做过了。
+    if let Some(origin) = origin
+        && is_shell_origin(origin)
+    {
+        return true;
+    }
     // 浏览器自己标的跨站来源：比 Origin 更难被网页伪造，直接拒。
     // same-origin / same-site / none（地址栏直接打开）都放行。
     if let Some(site) = headers
@@ -69,9 +86,6 @@ pub fn request_allowed(headers: &HeaderMap, local_only: bool) -> bool {
     {
         return false;
     }
-    let origin = headers
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok());
     match origin {
         None => true,
         Some(origin) => is_local_origin(origin) || same_authority(origin, host),
@@ -93,9 +107,20 @@ pub fn is_loopback_host(raw: &str) -> bool {
     }
 }
 
+/// 是否为桌面壳（Tauri 自定义协议）页面来源。
+///
+/// Linux / macOS 是 `tauri://localhost`，Windows 是 `http://tauri.localhost`。
+/// 精确匹配（不认 `tauri://任意域名`）：网页伪造不出这个 Origin，放行它无风险，
+/// 而前缀匹配会把 `tauri://evil.example` 也算进来。
+pub fn is_shell_origin(origin: &str) -> bool {
+    let origin = origin.trim().trim_end_matches('/');
+    origin.eq_ignore_ascii_case("tauri://localhost")
+        || origin.eq_ignore_ascii_case("http://tauri.localhost")
+}
+
 /// Origin 是否为本机 / 桌面壳来源。
 pub fn is_local_origin(origin: &str) -> bool {
-    if origin.starts_with("tauri://") {
+    if is_shell_origin(origin) {
         return true;
     }
     let authority = origin
@@ -223,6 +248,53 @@ mod tests {
         let mut map = headers(Some("127.0.0.1:3939"), None);
         map.insert("sec-fetch-site", HeaderValue::from_static("none"));
         assert!(request_allowed(&map, true));
+    }
+
+    #[test]
+    fn allows_desktop_shell_even_when_marked_cross_site() {
+        // 实测（WebKitGTK 2.54）：tauri://localhost 页面发往 127.0.0.1 的请求，
+        // 无论 fetch 还是 WebSocket 握手，都带 Sec-Fetch-Site: cross-site。
+        // 以前的实现因此把桌面端整个挡死（连 /api/health 都 403），
+        // 窗口永远停在「正在连接本地服务…」。
+        for origin in ["tauri://localhost", "http://tauri.localhost"] {
+            let mut map = headers(Some("127.0.0.1:3939"), Some(origin));
+            map.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+            map.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+            assert!(
+                request_allowed(&map, true),
+                "桌面壳的请求应该放行: {origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn cross_site_foreign_origin_still_blocked() {
+        // 桌面壳的例外不能顺带放过真正的跨站网页
+        for site in ["cross-site", "same-site"] {
+            let mut map = headers(Some("127.0.0.1:3939"), Some("https://evil.example"));
+            map.insert("sec-fetch-site", HeaderValue::from_str(site).unwrap());
+            assert!(!request_allowed(&map, true), "外站来源必须拒绝: {site}");
+        }
+        // 没有 Origin 但被标成 cross-site（例如被注入的 iframe 资源）也拒绝
+        let mut map = headers(Some("127.0.0.1:3939"), None);
+        map.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!request_allowed(&map, true));
+    }
+
+    #[test]
+    fn shell_origin_matching_is_exact() {
+        assert!(is_shell_origin("tauri://localhost"));
+        assert!(is_shell_origin("http://tauri.localhost"));
+        assert!(is_shell_origin("tauri://localhost/"));
+        // 前缀匹配会漏掉这些
+        assert!(!is_shell_origin("tauri://evil.example"));
+        assert!(!is_shell_origin("http://tauri.localhost.evil.example"));
+        assert!(!is_local_origin("tauri://evil.example"));
+        // 桌面壳来源也不能绕过 DNS rebinding 的 Host 校验
+        assert!(!request_allowed(
+            &headers(Some("evil.example:3939"), Some("tauri://localhost")),
+            true
+        ));
     }
 
     #[test]

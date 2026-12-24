@@ -273,12 +273,22 @@ async fn toggle_overlay(app: AppHandle, room_id: Option<u64>) -> Result<bool, St
     if let Some(window) = overlay_window(&app) {
         let visible = window.is_visible().unwrap_or(false);
         if visible {
+            // 隐藏前先记住用户拖到的位置；窗口本身保留，下次直接 show。
+            // 不销毁窗口是「第二次打开变普通窗口」的关键：niri 里已浮动的窗口
+            // 一旦 close 再重建，新窗口会被平铺布局接管。
+            let _ = save_overlay_geometry(app.clone()).await;
             window.hide().map_err(|e| e.to_string())?;
             return Ok(false);
         }
         window.show().map_err(|e| e.to_string())?;
+        let config = AppConfig::load();
+        let _ = window.set_always_on_top(config.overlay.always_on_top);
+        // 隐藏再显示时 niri 可能忘记浮动状态；重新浮动并恢复几何。
+        if niri::available() {
+            start_niri_overlay(&app, window.clone(), &config.overlay);
+        }
         // 锁定时窗口在往外放行输入，别把键盘焦点抢过来
-        if !AppConfig::load().overlay.click_through {
+        if !config.overlay.click_through {
             let _ = window.set_focus();
         }
         return Ok(true);
@@ -456,7 +466,8 @@ async fn focus_main(app: AppHandle) -> Result<(), String> {
 async fn close_overlay(app: AppHandle) -> Result<(), String> {
     let _ = save_overlay_geometry(app.clone()).await;
     if let Some(window) = overlay_window(&app) {
-        window.close().map_err(|e| e.to_string())?;
+        // 只隐藏不销毁：保留已浮动/透明/无边框的窗口，第二次打开不会退化成普通平铺窗口。
+        window.hide().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -562,6 +573,16 @@ fn create_overlay(app: &AppHandle, room_id: Option<u64>) -> Result<(), String> {
                 remember_geometry(app, |geometry| {
                     geometry.width = (logical.width.round() as u32).max(280);
                     geometry.height = (logical.height.round() as u32).max(160);
+                });
+            }
+            WindowEvent::CloseRequested { api, .. } => {
+                // 系统标题栏 / Alt+F4 也走「隐藏」，与页面里的关闭按钮保持一致，
+                // 避免销毁窗口后下一次打开被 niri 当成普通窗口平铺。
+                api.prevent_close();
+                let _ = window_for_events.hide();
+                let app = window_for_events.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = save_overlay_geometry(app).await;
                 });
             }
             _ => {}
