@@ -21,7 +21,7 @@ use crate::live;
 use crate::login::{self, Profile, QrPoll, QrSession};
 use crate::manage;
 use crate::model::{ChatEmoticon, Event, LiveEvent, User};
-use crate::room::{self, RoomInfo};
+use crate::room::{self, AudienceInfo, AudienceMember, RoomInfo};
 use crate::sender::{self, Credentials};
 use crate::tts::{self, TtsHandle, TtsJob};
 
@@ -103,6 +103,50 @@ pub struct Engine {
     inner: Arc<Inner>,
 }
 
+/// 观众榜缓存。面板每 30 秒轮询一次，多个窗口同时打开时避免重复打 B 站接口。
+#[derive(Debug, Clone)]
+struct CachedAudience {
+    info: AudienceInfo,
+    fetched_at: i64,
+}
+
+/// ONLINE_RANK_V3 推来的在线榜快照。
+#[derive(Debug, Clone)]
+struct CachedRoster {
+    members: Vec<AudienceMember>,
+    updated_at: i64,
+}
+
+/// ONLINE_RANK_V3 快照的有效期。B 站会在在线榜变化时推送新快照；
+/// 超过这个时间还没更新，就退回 REST 榜，避免把早就离开的人一直挂在面板上。
+const ROSTER_TTL_MS: i64 = 10 * 60 * 1000;
+
+/// 两条弹幕之间的最小间隔。B 站对同一账号有频率限制（大约 5 秒一条），
+/// 这里留 1 秒余量；超长输入会被拆成多条，按这个节奏排队发出去。
+const SEND_INTERVAL: Duration = Duration::from_secs(6);
+
+/// 命中「发送太频繁」后的重试等待。
+const SEND_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// 发送节奏。所有房间共用（B 站的限制按账号算）。
+#[derive(Debug, Default)]
+struct SendClock {
+    last: Option<std::time::Instant>,
+}
+
+/// 排队等待发送的一批弹幕（长文本已经切好）。
+#[derive(Debug)]
+struct SendJob {
+    room_id: u64,
+    chunks: Vec<String>,
+    /// 这批分片在整个输入里从第几条开始（第一条同步发，剩下的从 1 开始）
+    start: usize,
+    /// 整个输入一共拆成几条
+    total: usize,
+    credentials: Credentials,
+    config: crate::config::SendConfig,
+}
+
 struct Inner {
     http: HttpClient,
     config: Arc<RwLock<AppConfig>>,
@@ -116,6 +160,8 @@ struct Inner {
     /// WebSocket 握手必须带同一份 Cookie 与 uid，否则服务端会直接断开。
     credentials: Arc<RwLock<Option<Credentials>>>,
     seen: Mutex<HashMap<u64, SeenIds>>,
+    audiences: Mutex<HashMap<u64, CachedAudience>>,
+    rank_rosters: Mutex<HashMap<u64, CachedRoster>>,
     last_info_refresh: Mutex<HashMap<u64, i64>>,
     /// 刚发出、等待 B 站回推的弹幕文本，用于去掉重复回显
     pending_echoes: std::sync::Mutex<HashMap<u64, VecDeque<(String, i64)>>>,
@@ -123,6 +169,10 @@ struct Inner {
     echo_seq: std::sync::atomic::AtomicU64,
     /// 串行化「改配置 + 落盘」，避免多个入口互相覆盖
     config_io: tokio::sync::Mutex<()>,
+    /// 长弹幕发送队列：按 B 站频率限制逐条发出
+    send_tx: mpsc::UnboundedSender<SendJob>,
+    /// 所有发送入口共用的节奏闸门
+    send_gate: Arc<tokio::sync::Mutex<SendClock>>,
     started_at: i64,
     server_url: std::sync::Mutex<String>,
 }
@@ -186,6 +236,9 @@ impl Engine {
             }
         });
 
+        let (send_tx, mut send_rx) = mpsc::unbounded_channel::<SendJob>();
+        let send_gate = Arc::new(tokio::sync::Mutex::new(SendClock::default()));
+
         let engine = Self {
             inner: Arc::new(Inner {
                 http,
@@ -198,14 +251,25 @@ impl Engine {
                 login: RwLock::new(login),
                 credentials: Arc::new(RwLock::new(credentials)),
                 seen: Mutex::new(HashMap::new()),
+                audiences: Mutex::new(HashMap::new()),
+                rank_rosters: Mutex::new(HashMap::new()),
                 last_info_refresh: Mutex::new(HashMap::new()),
                 pending_echoes: std::sync::Mutex::new(HashMap::new()),
                 echo_seq: std::sync::atomic::AtomicU64::new(1),
                 config_io: tokio::sync::Mutex::new(()),
+                send_tx,
+                send_gate: send_gate.clone(),
                 started_at: now_millis(),
                 server_url: std::sync::Mutex::new(String::new()),
             }),
         };
+
+        let engine_for_send = engine.clone();
+        tokio::spawn(async move {
+            while let Some(job) = send_rx.recv().await {
+                engine_for_send.process_send_job(job).await;
+            }
+        });
 
         if let Err(err) = engine.refresh_login().await {
             tracing::warn!(%err, "刷新登录信息失败");
@@ -310,6 +374,8 @@ impl Engine {
         }
         // 退订后把房间相关的内存状态一并清掉，避免反复加退房间时线性增长
         self.inner.seen.lock().await.remove(&room_id);
+        self.inner.audiences.lock().await.remove(&room_id);
+        self.inner.rank_rosters.lock().await.remove(&room_id);
         self.inner.last_info_refresh.lock().await.remove(&room_id);
         self.inner.pending_echoes.lock().unwrap().remove(&room_id);
         self.inner.history.forget_room(room_id);
@@ -433,6 +499,9 @@ impl Engine {
             ClientEvent::Message(event) => {
                 self.handle_event(*event).await;
             }
+            ClientEvent::Audience(members) => {
+                self.store_rank_roster(room_id, members).await;
+            }
         }
     }
 
@@ -478,6 +547,11 @@ impl Engine {
             LiveEvent::LiveStatus { live_status } => Some(*live_status),
             _ => None,
         };
+
+        if live_status_change.is_some() {
+            // 开播/下播时丢掉上一场的在线榜，别让旧观众挂在新一场直播里。
+            self.clear_audience_state(room_id).await;
+        }
 
         self.update_room(room_id, |state| {
             state.message_count += 1;
@@ -535,16 +609,7 @@ impl Engine {
         if !tts_config.enabled {
             return;
         }
-        let allowed = match &event.body {
-            LiveEvent::Chat { .. } => tts_config.read_chat,
-            LiveEvent::Gift { .. } => tts_config.read_gift,
-            LiveEvent::Guard { .. } => tts_config.read_guard,
-            LiveEvent::SuperChat { price, .. } => {
-                tts_config.read_super_chat && *price >= tts_config.min_super_chat_price
-            }
-            _ => false,
-        };
-        if !allowed {
+        if !tts::should_read(&event.body, &tts_config) {
             return;
         }
         let Some(text) = event.body.tts_text() else {
@@ -584,14 +649,16 @@ impl Engine {
         };
         let mut changed = false;
 
-        if let Ok((count, text)) = room::fetch_online(&self.inner.http, room_id, uid).await {
+        if let Ok(info) = room::fetch_audience(&self.inner.http, room_id, uid, 50).await {
+            let info = self.compose_audience(room_id, info).await;
+            self.store_audience(room_id, &info).await;
             let mut rooms = self.inner.rooms.write().await;
             if let Some(state) = rooms.get_mut(&room_id) {
-                if state.online != count || state.online_text != text {
+                if state.online != info.online || state.online_text != info.online_text {
                     changed = true;
                 }
-                state.online = count;
-                state.online_text = text;
+                state.online = info.online;
+                state.online_text = info.online_text.clone();
             }
         }
 
@@ -620,9 +687,90 @@ impl Engine {
         changed
     }
 
+    /// 官方在线榜观众列表。10 秒内复用缓存，避免面板轮询打爆 B 站接口。
+    pub async fn audience(&self, room_id: u64) -> Result<AudienceInfo> {
+        let uid = self
+            .room_state(room_id)
+            .await
+            .map(|state| state.info.uid)
+            .ok_or_else(|| Error::NotFound("该房间未被订阅".into()))?;
+        {
+            let cache = self.inner.audiences.lock().await;
+            if let Some(cached) = cache.get(&room_id)
+                && now_millis() - cached.fetched_at < 10_000
+            {
+                return Ok(cached.info.clone());
+            }
+        }
+        let info = room::fetch_audience(&self.inner.http, room_id, uid, 50).await?;
+        let info = self.compose_audience(room_id, info).await;
+        self.store_audience(room_id, &info).await;
+        Ok(info)
+    }
+
+    /// ONLINE_RANK_V3 是官方在线榜的实时快照；存下来作为「谁在线」的权威来源。
+    async fn store_rank_roster(&self, room_id: u64, mut members: Vec<AudienceMember>) {
+        // 空列表也是有效快照：官方明确说「现在没有在线观众」。
+        // 不能删掉缓存，否则会退回 REST 榜，把刚离开的人又显示出来。
+        let mut seen = HashSet::new();
+        members.retain(|member| member.uid != 0 && seen.insert(member.uid));
+        members.sort_by(|left, right| {
+            left.rank
+                .cmp(&right.rank)
+                .then(right.score.cmp(&left.score))
+        });
+        self.inner.rank_rosters.lock().await.insert(
+            room_id,
+            CachedRoster {
+                members,
+                updated_at: now_millis(),
+            },
+        );
+        self.inner.audiences.lock().await.remove(&room_id);
+    }
+
+    async fn clear_audience_state(&self, room_id: u64) {
+        self.inner.rank_rosters.lock().await.remove(&room_id);
+        self.inner.audiences.lock().await.remove(&room_id);
+    }
+
+    /// 把 REST 榜与 ONLINE_RANK_V3 快照合并成展示列表。
+    ///
+    /// 关键点：**快照新鲜时它决定「谁在线」**，REST 榜只补贡献值 / 勋章；
+    /// 本地事件里见过的人不算在线（他们可能早就退出了）。
+    async fn compose_audience(&self, room_id: u64, mut info: AudienceInfo) -> AudienceInfo {
+        let now = now_millis();
+        let anchor_uid = self
+            .room_state(room_id)
+            .await
+            .map(|state| state.info.uid)
+            .unwrap_or(0);
+        let roster = self.inner.rank_rosters.lock().await.get(&room_id).cloned();
+        info.members = compose_members(info.members, roster.as_ref(), now);
+        remove_anchor(&mut info.members, anchor_uid);
+        cap_to_online(&mut info.members, info.online);
+        if info.online.is_none() && !info.members.is_empty() {
+            info.online = Some(info.members.len() as u64);
+            if info.online_text.trim().is_empty() {
+                info.online_text = crate::model::format_count(info.members.len() as u64);
+            }
+        }
+        info
+    }
+
+    async fn store_audience(&self, room_id: u64, info: &AudienceInfo) {
+        self.inner.audiences.lock().await.insert(
+            room_id,
+            CachedAudience {
+                info: info.clone(),
+                fetched_at: now_millis(),
+            },
+        );
+    }
+
     // ---------------------------------------------------------------- 发送
 
-    pub async fn send_danmaku(&self, room_id: u64, text: &str) -> Result<()> {
+    pub async fn send_danmaku(&self, room_id: u64, text: &str) -> Result<usize> {
         let credentials = self
             .inner
             .credentials
@@ -631,10 +779,108 @@ impl Engine {
             .clone()
             .filter(Credentials::is_valid)
             .ok_or(Error::NotLoggedIn)?;
+        sender::validate_total(text)?;
         let send_config = self.inner.config.read().await.send.clone();
-        sender::send_danmaku(&self.inner.http, &credentials, room_id, text, &send_config).await?;
+        // B 站单条上限就是 20 字；配置里改大也不越过它，否则会被 10032 拒掉。
+        let max_units = send_config.max_length.clamp(1, 20);
+        let chunks = sender::split_batches(text, max_units);
+        if chunks.is_empty() {
+            return Err(Error::Send {
+                code: -1,
+                message: "弹幕内容不能为空".into(),
+            });
+        }
+        let total = chunks.len();
+        let mut job = SendJob {
+            room_id,
+            chunks,
+            start: 0,
+            total,
+            credentials,
+            config: send_config,
+        };
+        // 第一条同步发：登录过期 / 被禁言 / 风控这类错误要立刻回到输入条，
+        // 不能等后台队列再通过 WebSocket 提示。
+        let first = job.chunks.remove(0);
+        self.send_one_chunk(&job, &first).await?;
+        self.publish_local_chat(job.room_id, &job.credentials, &first)
+            .await;
+        if !job.chunks.is_empty() {
+            job.start = 1;
+            self.inner
+                .send_tx
+                .send(job)
+                .map_err(|_| Error::other("发送队列已关闭"))?;
+        }
+        Ok(total)
+    }
 
-        // 本地先回显一条；B 站随后推回的同一条由 is_echo_of_own_message 丢弃。
+    /// 后台发送一批已经切好的弹幕：逐条限速、失败时把原因转成界面提示。
+    async fn process_send_job(&self, job: SendJob) {
+        for (index, chunk) in job.chunks.iter().enumerate() {
+            match self.send_one_chunk(&job, chunk).await {
+                Ok(()) => {
+                    self.publish_local_chat(job.room_id, &job.credentials, chunk)
+                        .await;
+                }
+                Err(err) => {
+                    let prefix = if job.total > 1 {
+                        format!("第 {}/{} 条发送失败", job.start + index + 1, job.total)
+                    } else {
+                        "发送失败".to_string()
+                    };
+                    tracing::warn!(room_id = job.room_id, %err, "弹幕发送失败");
+                    self.notice("error", format!("{prefix}：{err}"));
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 发一条，命中频率限制时自动后退重试。
+    async fn send_one_chunk(&self, job: &SendJob, chunk: &str) -> Result<()> {
+        let mut attempts = 0;
+        loop {
+            let result = {
+                let mut gate = self.acquire_send_slot().await;
+                let result = sender::send_danmaku(
+                    &self.inner.http,
+                    &job.credentials,
+                    job.room_id,
+                    chunk,
+                    &job.config,
+                )
+                .await;
+                gate.last = Some(std::time::Instant::now());
+                result
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(err) if attempts < 2 && is_rate_limited(&err) => {
+                    attempts += 1;
+                    tracing::warn!(attempts, "发送太频繁，等待后重试");
+                    tokio::time::sleep(SEND_RETRY_DELAY).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// 等到距离上一条弹幕满 [SEND_INTERVAL]，再交出节奏闸门。
+    async fn acquire_send_slot(&self) -> tokio::sync::MutexGuard<'_, SendClock> {
+        let gate = self.inner.send_gate.lock().await;
+        if let Some(last) = gate.last {
+            let elapsed = last.elapsed();
+            if elapsed < SEND_INTERVAL {
+                tokio::time::sleep(SEND_INTERVAL - elapsed).await;
+            }
+        }
+        gate
+    }
+
+    /// 把刚发出去的一条弹幕在本地弹幕墙里回显。
+    async fn publish_local_chat(&self, room_id: u64, credentials: &Credentials, text: &str) {
+        // B 站随后推回的同一条由 is_echo_of_own_message 丢弃。
         // id 用自增序号，避免同一毫秒连发两条时撞 id 被 mark_seen 吞掉。
         let seq = self
             .inner
@@ -658,7 +904,6 @@ impl Engine {
             },
         };
         self.publish_event(event).await;
-        Ok(())
     }
 
     /// 记下「刚发出去、等待确认」的弹幕，供回推去重用。
@@ -797,8 +1042,9 @@ impl Engine {
 
     /// 发一条表情弹幕：成功后本地立刻回显，图上得去也看得见。
     ///
-    /// 回显形状跟着 B 站回推走：大表情（有 `unique`）回显成一张图，
-    /// 文本表情（小黄脸这类）回显成正文里的行内表情。
+    /// 回显形状跟着 B 站回推走：只有无文本的 `dm_type=1` 兜底表情回显成大图；
+    /// 有文本的一律按正文行内表情回显。因为带文本时 B 站走的是文本展开路径，
+    /// 不认 `unique` 的大表情标识，回显不能比真实直播间多一张图。
     #[allow(clippy::too_many_arguments)]
     pub async fn send_emoticon(
         &self,
@@ -812,16 +1058,22 @@ impl Engine {
     ) -> Result<()> {
         let credentials = self.creds().await?;
         let send_config = self.inner.config.read().await.send.clone();
-        sender::send_emoticon(
-            &self.inner.http,
-            &credentials,
-            room_id,
-            unique,
-            text,
-            id,
-            &send_config,
-        )
-        .await?;
+        {
+            // 和普通弹幕共用节奏闸门：表情也是弹幕，混着发同样会触发 10031
+            let mut gate = self.acquire_send_slot().await;
+            let result = sender::send_emoticon(
+                &self.inner.http,
+                &credentials,
+                room_id,
+                unique,
+                text,
+                id,
+                &send_config,
+            )
+            .await;
+            gate.last = Some(std::time::Instant::now());
+            result?;
+        }
 
         let seq = self
             .inner
@@ -830,7 +1082,7 @@ impl Engine {
         self.remember_echo(room_id, text.trim());
         let text = text.trim();
         let url = url.trim();
-        let sticker = !unique.trim().is_empty();
+        let sticker = text.is_empty() && !unique.trim().is_empty();
         let event = Event {
             id: format!("local-{}-{}", now_millis(), seq),
             ts: now_millis(),
@@ -1018,7 +1270,126 @@ impl Engine {
 /// 本地回显与 B 站回推之间的匹配窗口
 const ECHO_TTL_MS: i64 = 20_000;
 
-/// 在待确认队列里找一条与 text 匹配的回显并消费掉。
+/// 官方实时在线榜（ONLINE_RANK_V3）是「谁现在真的在房间里」的唯一权威来源。
+/// 快照新鲜时只用它的人，REST 榜只用来给同一个人补贡献值 / 勋章；
+/// 快照过期或还没收到时才退回 REST 榜。本地历史观众不算在线。
+fn compose_members(
+    rest: Vec<AudienceMember>,
+    roster: Option<&CachedRoster>,
+    now: i64,
+) -> Vec<AudienceMember> {
+    let fresh = roster.filter(|roster| now.saturating_sub(roster.updated_at) <= ROSTER_TTL_MS);
+    let mut merged: BTreeMap<u64, AudienceMember> = BTreeMap::new();
+    match fresh {
+        Some(roster) => {
+            // 先放官方实时榜的人（决定「谁在线」），再拿 REST 榜补细节
+            for member in &roster.members {
+                merge_member(&mut merged, member.clone());
+            }
+            for member in rest {
+                if let Some(existing) = merged.get_mut(&member.uid) {
+                    enrich_member(existing, member);
+                }
+            }
+        }
+        None => {
+            for member in rest {
+                merge_member(&mut merged, member);
+            }
+        }
+    }
+    let mut members: Vec<_> = merged.into_values().collect();
+    let rank_key = |member: &AudienceMember| {
+        if member.rank == 0 {
+            u32::MAX
+        } else {
+            member.rank
+        }
+    };
+    members.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then(rank_key(left).cmp(&rank_key(right)))
+            .then(left.name.cmp(&right.name))
+    });
+    for (index, member) in members.iter_mut().enumerate() {
+        member.rank = index as u32 + 1;
+    }
+    members
+}
+
+/// 用 REST 榜给实时榜里的同一个人补分数 / 勋章，但保留实时榜的名次。
+fn enrich_member(existing: &mut AudienceMember, extra: AudienceMember) {
+    if existing.name.trim().is_empty() {
+        existing.name = extra.name;
+    }
+    if existing.face.trim().is_empty() {
+        existing.face = extra.face;
+    }
+    existing.score = existing.score.max(extra.score);
+    existing.guard_level = existing.guard_level.max(extra.guard_level);
+    existing.wealth_level = existing.wealth_level.max(extra.wealth_level);
+    if existing.medal.is_none() {
+        existing.medal = extra.medal;
+    }
+}
+
+/// 在线榜接口有时把主播自己也列进去；「房间观众」列表里不应该出现主播。
+fn remove_anchor(members: &mut Vec<AudienceMember>, anchor_uid: u64) {
+    if anchor_uid == 0 {
+        return;
+    }
+    let before = members.len();
+    members.retain(|member| member.uid != anchor_uid);
+    if members.len() != before {
+        for (index, member) in members.iter_mut().enumerate() {
+            member.rank = index as u32 + 1;
+        }
+    }
+}
+
+/// 面板上的名字不能比官方在线人数还多：接口偶尔会给出一份比 count 更长的
+/// 榜单（比如进房时间榜里还留着刚离开的人），这里按 count 截断兜底。
+fn cap_to_online(members: &mut Vec<AudienceMember>, online: Option<u64>) {
+    if let Some(online) = online {
+        let limit = online as usize;
+        if members.len() > limit {
+            members.truncate(limit);
+        }
+    }
+}
+
+fn merge_member(merged: &mut BTreeMap<u64, AudienceMember>, incoming: AudienceMember) {
+    if incoming.uid == 0 {
+        return;
+    }
+    if let Some(existing) = merged.get_mut(&incoming.uid) {
+        if existing.name.trim().is_empty() {
+            existing.name = incoming.name;
+        }
+        if existing.face.trim().is_empty() {
+            existing.face = incoming.face;
+        }
+        existing.score = existing.score.max(incoming.score);
+        existing.guard_level = existing.guard_level.max(incoming.guard_level);
+        existing.wealth_level = existing.wealth_level.max(incoming.wealth_level);
+        if existing.medal.is_none() {
+            existing.medal = incoming.medal;
+        }
+        if existing.rank == 0 || (incoming.rank > 0 && incoming.rank < existing.rank) {
+            existing.rank = incoming.rank;
+        }
+    } else {
+        merged.insert(incoming.uid, incoming);
+    }
+}
+
+/// 这条错误是不是「发送太频繁」，可以稍等后重试。
+fn is_rate_limited(err: &Error) -> bool {
+    matches!(err, Error::Send { code: 10031, .. })
+}
+
 fn take_pending_echo(queue: &mut VecDeque<(String, i64)>, text: &str, now: i64) -> bool {
     queue.retain(|(_, ts)| now - ts < ECHO_TTL_MS);
     let target = text.trim();
@@ -1062,6 +1433,108 @@ mod tests {
             1_000 + ECHO_TTL_MS + 1
         ));
         assert!(queue.is_empty(), "过期条目应被清理");
+    }
+
+    #[test]
+    fn merge_member_prefers_richer_audience_data() {
+        let mut merged = BTreeMap::new();
+        merge_member(
+            &mut merged,
+            AudienceMember {
+                rank: 0,
+                uid: 42,
+                name: "YoiHan".into(),
+                face: String::new(),
+                score: 0,
+                guard_level: 0,
+                wealth_level: 0,
+                medal: None,
+            },
+        );
+        merge_member(
+            &mut merged,
+            AudienceMember {
+                rank: 3,
+                uid: 42,
+                name: String::new(),
+                face: "https://i0.hdslb.com/bfs/face/a.jpg".into(),
+                score: 128_000,
+                guard_level: 3,
+                wealth_level: 12,
+                medal: None,
+            },
+        );
+        let member = merged.get(&42).unwrap();
+        assert_eq!(member.name, "YoiHan");
+        assert!(member.face.ends_with("a.jpg"));
+        assert_eq!(member.score, 128_000);
+        assert_eq!(member.guard_level, 3);
+        assert_eq!(member.wealth_level, 12);
+        assert_eq!(member.rank, 3);
+    }
+
+    fn member(uid: u64, score: u64) -> AudienceMember {
+        AudienceMember {
+            uid,
+            name: format!("用户{uid}"),
+            score,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fresh_online_roster_wins_over_stale_rest_entries() {
+        let rest = (1..=7).map(|uid| member(uid, 0)).collect();
+        let roster = CachedRoster {
+            members: vec![member(1, 30), member(2, 10), member(3, 0)],
+            updated_at: 1_000,
+        };
+        let members = compose_members(rest, Some(&roster), 2_000);
+        let uids: Vec<u64> = members.iter().map(|member| member.uid).collect();
+        assert_eq!(uids.len(), 3, "只应显示官方实时在线榜里的 3 个人: {uids:?}");
+        assert_eq!(uids, vec![1, 2, 3]);
+        // REST 里的贡献值仍然用来补全同一个人
+        assert_eq!(members[0].score, 30);
+    }
+
+    #[test]
+    fn authoritative_empty_roster_clears_the_list() {
+        let rest = vec![member(1, 9), member(2, 8)];
+        let roster = CachedRoster {
+            members: Vec::new(),
+            updated_at: 1_000,
+        };
+        assert!(compose_members(rest, Some(&roster), 2_000).is_empty());
+    }
+
+    #[test]
+    fn stale_roster_falls_back_to_rest_entries() {
+        let rest: Vec<AudienceMember> = (1..=7).map(|uid| member(uid, 0)).collect();
+        let roster = CachedRoster {
+            members: vec![member(1, 0)],
+            updated_at: 0,
+        };
+        let members = compose_members(rest, Some(&roster), ROSTER_TTL_MS + 1);
+        assert_eq!(members.len(), 7);
+    }
+
+    #[test]
+    fn audience_list_never_exceeds_reported_online_count() {
+        let mut members: Vec<AudienceMember> = (1..=7).map(|uid| member(uid, 0)).collect();
+        cap_to_online(&mut members, Some(3));
+        assert_eq!(members.len(), 3);
+        cap_to_online(&mut members, None);
+        assert_eq!(members.len(), 3, "没有在线人数时不做截断");
+    }
+
+    #[test]
+    fn audience_list_excludes_the_anchor() {
+        let mut members = vec![member(7, 0), member(8, 0), member(9, 0)];
+        remove_anchor(&mut members, 8);
+        let uids: Vec<u64> = members.iter().map(|member| member.uid).collect();
+        assert_eq!(uids, vec![7, 9]);
+        assert_eq!(members[0].rank, 1);
+        assert_eq!(members[1].rank, 2);
     }
 
     #[test]

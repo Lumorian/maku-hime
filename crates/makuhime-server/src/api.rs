@@ -29,6 +29,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/rooms", post(add_room))
         .route("/api/rooms/{id}", delete(remove_room).get(get_room))
         .route("/api/rooms/{id}/refresh", post(refresh_room))
+        .route("/api/rooms/{id}/audience", get(room_audience))
         .route("/api/send", post(send_danmaku))
         .route("/api/live/start", post(start_live))
         .route("/api/live/stop", post(stop_live))
@@ -129,6 +130,13 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn state(State(app): State<SharedState>) -> Json<Snapshot> {
     Json(app.engine.snapshot().await)
+}
+
+async fn room_audience(
+    State(app): State<SharedState>,
+    Path(id): Path<u64>,
+) -> ApiResult<makuhime_core::room::AudienceInfo> {
+    Ok(Json(app.engine.audience(id).await?))
 }
 
 // ---------------------------------------------------------------- WebSocket
@@ -236,8 +244,8 @@ async fn send_danmaku(
     State(app): State<SharedState>,
     Json(body): Json<SendRequest>,
 ) -> ApiResult<serde_json::Value> {
-    app.engine.send_danmaku(body.room_id, &body.text).await?;
-    Ok(Json(json!({ "ok": true })))
+    let chunks = app.engine.send_danmaku(body.room_id, &body.text).await?;
+    Ok(Json(json!({ "ok": true, "chunks": chunks })))
 }
 
 // ---------------------------------------------------------------- 开播 / 停播

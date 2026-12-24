@@ -53,6 +53,8 @@ read_chat = true
 read_gift = true
 read_guard = true
 read_super_chat = true
+# 是否播报「进入直播间」（关注 / 分享等变体不播；觉得吵可以关掉）
+read_enter = true
 min_super_chat_price = 0
 max_chars = 60
 max_queue = 32
@@ -68,7 +70,8 @@ max_queue = 32
 color = 16777215       # 十进制 RGB，默认白色
 font_size = 25
 mode = 1
-# 一条弹幕的字数上限：一个 [表情] 算 1 个字（跟 B 站官方输入框同口径）
+# 单条弹幕的字数上限：一个 [表情] 算 1 个字（跟 B 站官方输入框同口径）
+# 超过这个长度的输入会自动拆成多条，按 B 站频率限制逐条发送
 max_length = 20
 
 # 启动时自动订阅的房间号

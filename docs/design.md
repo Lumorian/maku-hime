@@ -63,7 +63,7 @@
 | 分区目录 | `preLive/GetAreaListForLive`（大分区 → 小分区，注意 **id 是字符串**）、`room/v1/Area/getMyChooseArea` |
 | 封面上传 | `POST api.bilibili.com/x/upload/web/image`（multipart：bucket=live、dir=new_room_cover）→ 拿 location 再提交到 UpdatePreLiveInfo |
 | 表情面板 | `GET xlive/web-ucenter/v2/emoticon/GetEmoticons?platform=pc&room_id=`；文字在 `emoji` 字段，唯一标识在 `emoticon_unique`（`official_331` 这种） |
-| 发表情 | 同一个 `msg/send`，**发文本 + 带 WBI 签名**（`wts` / `w_rid`，并照网页形状补 `web_location` / `statistics` / `reply_mid` / `jumpfrom`）。签名是关键：不签名时 `code` 仍是 0，但服务端不会展开表情，历史里 `emots=null`，直播间只剩 `[包名_表情名]` 文本；签名后老牌小黄脸（`[滑稽]`/笑哭/吃瓜）与通用表情都会渲染成图。装扮包 / IP 联动包 / `tv_` 系列 / 部分新小黄脸 B 站不展开，由前端本地表情目录兜底渲染。客户端主动带 `dm_type=1` + `emoticon_unique` 依然一律 `10203`（实测：`emoticonOptions` camel/snake、`emoticon_id`、带不带签名都不行） |
+| 发表情 | 同一个 `msg/send`，**发文本 + 带 WBI 签名**（`wts` / `w_rid`，并照网页形状补 `web_location` / `statistics` / `reply_mid` / `jumpfrom`）。签名是关键：不签名时 `code` 仍是 0，但服务端不会展开表情，历史里 `emots=null`，直播间只剩 `[包名_表情名]` 文本；签名后老牌小黄脸（`[滑稽]`/笑哭/吃瓜）与通用表情都会渲染成图。装扮包 / IP 联动包 / `tv_` 系列 / 部分新小黄脸 B 站不展开，前端以 B 站直播表情面板的 82 项白名单过滤，只展示白名单内且服务端下发了图片的文本表情；`[福]` / `[兔年]` 等评论区专属条目已排除。客户端主动带 `dm_type=1` + `emoticon_unique` 依然一律 `10203`（实测：`emoticonOptions` camel/snake、`emoticon_id`、带不带签名都不行） |
 
 消息侧：`DANMU_MSG` 仍是 JSON；**礼物与进房已经迁移到 protobuf**
 （`SEND_GIFT_V2` / `INTERACT_WORD_V2` 的 `data.pb` 是 base64 protobuf）。

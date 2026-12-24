@@ -192,11 +192,7 @@ pub async fn fetch(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        cover: cover
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string(),
+        cover: normalize_cover_url(cover.get("url").and_then(Value::as_str).unwrap_or_default()),
         cover_status: cover
             .get("auditStatus")
             .and_then(Value::as_i64)
@@ -448,7 +444,7 @@ pub async fn upload_cover(
         .and_then(Value::as_i64)
         .unwrap_or(0);
     Ok(CoverOutcome {
-        cover: location,
+        cover: normalize_cover_url(&location),
         status,
         reason: audit
             .get("audit_title_reason")
@@ -497,6 +493,31 @@ fn as_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// 把 B 站返回的封面地址补成 https 绝对地址。
+///
+/// PreLive 在不同账号 / 版本下会返回 `https://`、`http://`、`//host/...`
+/// 甚至只有 `/bfs/...` 的写法；面板（Tauri WebView）的 CSP 只允许 https 图片，
+/// 原样塞进 `<img>` 就会显示成破图。
+fn normalize_cover_url(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = raw.strip_prefix("//") {
+        return format!("https://{rest}");
+    }
+    if let Some(rest) = raw.strip_prefix("http://") {
+        return format!("https://{rest}");
+    }
+    if raw.starts_with("https://") {
+        return raw.to_string();
+    }
+    if raw.starts_with('/') {
+        return format!("https://i0.hdslb.com{raw}");
+    }
+    format!("https://{raw}")
 }
 
 fn is_private_host(host: &str) -> bool {
@@ -617,6 +638,33 @@ mod tests {
             assert!(url.contains(key), "缺少 {key}: {url}");
         }
         assert!(url.contains("roomid=1"));
+    }
+
+    #[test]
+    fn normalizes_cover_urls_for_the_webview() {
+        // B 站的封面字段有时是协议相对 / http / 裸路径；面板的 CSP 只放行 https，
+        // 直接塞进 <img> 会加载失败，所以统一补成 https 绝对地址。
+        assert_eq!(
+            normalize_cover_url("//i0.hdslb.com/bfs/live/a.jpg"),
+            "https://i0.hdslb.com/bfs/live/a.jpg"
+        );
+        assert_eq!(
+            normalize_cover_url("http://i0.hdslb.com/bfs/live/a.jpg"),
+            "https://i0.hdslb.com/bfs/live/a.jpg"
+        );
+        assert_eq!(
+            normalize_cover_url("https://i0.hdslb.com/bfs/live/a.jpg"),
+            "https://i0.hdslb.com/bfs/live/a.jpg"
+        );
+        assert_eq!(
+            normalize_cover_url("/bfs/live/a.jpg"),
+            "https://i0.hdslb.com/bfs/live/a.jpg"
+        );
+        assert_eq!(
+            normalize_cover_url("i0.hdslb.com/bfs/live/a.jpg"),
+            "https://i0.hdslb.com/bfs/live/a.jpg"
+        );
+        assert_eq!(normalize_cover_url("  "), "");
     }
 
     #[test]

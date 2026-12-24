@@ -37,6 +37,8 @@ pub enum ClientEvent {
     AuthRejected { code: i64 },
     /// 一条归一化事件
     Message(Box<Event>),
+    /// ONLINE_RANK_V3 在线榜快照（官方接口在无贡献值时返回空，必须靠它补齐）
+    Audience(Vec<room::AudienceMember>),
     /// 心跳回复带回来的人气值
     Popularity(u64),
     /// 不影响主流程的告警
@@ -252,7 +254,12 @@ impl DanmakuClient {
                                     OP_MESSAGE => {
                                         let Ok(value) = frame.json::<Value>() else { continue };
                                         let now = now_millis();
-                                        if let Some(event) = parser::parse_event(&value, self.room_id, now)
+                                        if let Some(members) = parser::parse_online_rank_v3(&value) {
+                                            if !emit(tx, ClientEvent::Audience(members), cancel).await {
+                                                return Ok(());
+                                            }
+                                        } else if let Some(event) =
+                                            parser::parse_event(&value, self.room_id, now)
                                             && !emit(tx, ClientEvent::Message(Box::new(event)), cancel)
                                                 .await
                                         {

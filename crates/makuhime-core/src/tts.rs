@@ -20,6 +20,7 @@ use serde_json::Value;
 use tokio::sync::{RwLock, mpsc};
 
 use crate::config::{AppConfig, MimoConfig, TtsConfig, TtsProvider};
+use crate::model::{EnterKind, LiveEvent};
 
 /// 一条播报任务。
 #[derive(Debug, Clone, Serialize)]
@@ -151,6 +152,21 @@ pub fn spawn(
         limit,
         dropped,
         backend,
+    }
+}
+
+/// 这条事件要不要朗读。进房只认真正的「进入直播间」，
+/// 关注 / 分享 / 互粉这些变体不播，避免刷屏。
+pub fn should_read(body: &LiveEvent, cfg: &TtsConfig) -> bool {
+    match body {
+        LiveEvent::Chat { .. } => cfg.read_chat,
+        LiveEvent::Gift { .. } => cfg.read_gift,
+        LiveEvent::Guard { .. } => cfg.read_guard,
+        LiveEvent::SuperChat { price, .. } => {
+            cfg.read_super_chat && *price >= cfg.min_super_chat_price
+        }
+        LiveEvent::Enter { kind, .. } => cfg.read_enter && *kind == EnterKind::Enter,
+        _ => false,
     }
 }
 
@@ -607,6 +623,34 @@ mod tests {
                 .block_on(resolve_backend(&missing))
                 .contains("api_key")
         );
+    }
+
+    #[test]
+    fn enter_events_follow_the_dedicated_switch() {
+        let enter = crate::model::LiveEvent::Enter {
+            user: crate::model::User {
+                uid: 1,
+                name: "观众".into(),
+                ..Default::default()
+            },
+            kind: crate::model::EnterKind::Enter,
+        };
+        let disabled = TtsConfig {
+            read_enter: false,
+            ..Default::default()
+        };
+        assert!(!should_read(&enter, &disabled));
+        let enabled = TtsConfig {
+            read_enter: true,
+            ..Default::default()
+        };
+        assert!(should_read(&enter, &enabled));
+        // 关注 / 分享这类「进入」变体不刷屏
+        let follow = crate::model::LiveEvent::Enter {
+            user: crate::model::User::default(),
+            kind: crate::model::EnterKind::Follow,
+        };
+        assert!(!should_read(&follow, &enabled));
     }
 
     #[test]

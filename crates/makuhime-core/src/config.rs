@@ -269,6 +269,8 @@ pub struct TtsConfig {
     pub read_gift: bool,
     pub read_guard: bool,
     pub read_super_chat: bool,
+    /// 是否播报「进入直播间」（关注 / 分享等变体不播）
+    pub read_enter: bool,
     pub min_super_chat_price: f64,
     /// 单条播报的最大字数，超出截断
     pub max_chars: usize,
@@ -290,6 +292,7 @@ impl Default for TtsConfig {
             read_gift: true,
             read_guard: true,
             read_super_chat: true,
+            read_enter: true,
             min_super_chat_price: 0.0,
             max_chars: 60,
             max_queue: 32,
@@ -464,7 +467,8 @@ impl AppConfig {
             tracing::warn!(command = ?self.tts.command, "TTS 命令行指向 shell，已忽略");
             self.tts.command.clear();
         }
-        self.send.max_length = self.send.max_length.clamp(1, 40);
+        // B 站单条弹幕上限就是 20 字；配得更大只会让发送失败，这里先收拢。
+        self.send.max_length = self.send.max_length.clamp(1, 20);
         self
     }
 }

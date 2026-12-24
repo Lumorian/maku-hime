@@ -679,13 +679,7 @@ mod tests {
         ];
         let (signed, w_rid) = sign_pairs(&pairs, "ea1db124af3c7062474693fa704f4ff8", 1_792_951_565);
         // wts 只保留一份，且排在排序后的正确位置
-        assert_eq!(
-            signed
-                .iter()
-                .filter(|(k, _)| k == "wts")
-                .count(),
-            1
-        );
+        assert_eq!(signed.iter().filter(|(k, _)| k == "wts").count(), 1);
         let query = signed
             .iter()
             .map(|(k, v)| format!("{k}={v}"))

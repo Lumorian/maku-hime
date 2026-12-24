@@ -134,8 +134,8 @@ fn emote_token_len(chars: &[char], start: usize) -> Option<usize> {
         return None;
     }
     let end_limit = (start + EMOTE_TOKEN_MAX_CHARS + 2).min(chars.len());
-    for end in start + 1..end_limit {
-        match chars[end] {
+    for (end, ch) in chars.iter().enumerate().take(end_limit).skip(start + 1) {
+        match *ch {
             ']' => return (end > start + 1).then_some(end - start + 1),
             // 中间又冒出方括号，说明这不是一个合法表情标记
             '[' => return None,
@@ -166,6 +166,84 @@ pub fn display_len(text: &str) -> usize {
         }
     }
     count
+}
+
+/// 一次输入最多拆成这么多条弹幕（防止把一整本书粘进来刷屏）。
+pub const CHAT_TOTAL_MAX: usize = 2000;
+
+/// 整段输入的原始字符上限。表情标记本身也占字符，长表情一多时
+/// 显示长度还没到上限，原始字符就会先撑爆请求体。
+pub const CHAT_TOTAL_RAW_MAX: usize = 8000;
+
+/// 整段输入的本地校验（按「显示长度」算，表情算 1 个字）。
+///
+/// 单条弹幕仍然受 [validate] 的 `max_length` 与 [CHAT_RAW_MAX] 约束；
+/// 这个函数只负责「整段输入是不是一个正常人可以一次贴进来的量」。
+pub fn validate_total(text: &str) -> Result<()> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Send {
+            code: -1,
+            message: "弹幕内容不能为空".into(),
+        });
+    }
+    let units = display_len(trimmed);
+    if units > CHAT_TOTAL_MAX {
+        return Err(Error::Send {
+            code: -2,
+            message: format!(
+                "一次最多发送 {CHAT_TOTAL_MAX} 个字（会自动拆成多条），当前 {units} 个字"
+            ),
+        });
+    }
+    let raw = trimmed.chars().count();
+    if raw > CHAT_TOTAL_RAW_MAX {
+        return Err(Error::Send {
+            code: -2,
+            message: format!(
+                "一次最多发送 {CHAT_TOTAL_RAW_MAX} 个字符（表情本身也占字符），当前 {raw} 个"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// 把长文本拆成 B 站能接受的多条弹幕。
+///
+/// 每个分片同时满足两个上限：显示长度 `max_units`（`[表情]` 算 1 个字）
+/// 与原始字符 [CHAT_RAW_MAX]。切分时不会把 `[表情]` 标记拆成半截。
+pub fn split_batches(text: &str, max_units: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let max_units = max_units.max(1);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut batches = Vec::new();
+    let mut current = String::new();
+    let mut units = 0;
+    let mut raw = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        let token_len = emote_token_len(&chars, index).unwrap_or(1);
+        // 表情算 1 个字；普通字符与表情标记都按原始字符数占位
+        let token_units = 1;
+        if !current.is_empty()
+            && (units + token_units > max_units || raw + token_len > CHAT_RAW_MAX)
+        {
+            batches.push(std::mem::take(&mut current));
+            units = 0;
+            raw = 0;
+        }
+        current.extend(chars[index..index + token_len].iter());
+        units += token_units;
+        raw += token_len;
+        index += token_len;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// 发送前能本地发现的错误就不打网络请求。
@@ -405,6 +483,70 @@ mod tests {
     }
 
     #[test]
+    fn splits_long_text_into_display_sized_batches() {
+        let text = "字".repeat(45);
+        let batches = split_batches(&text, 20);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].chars().count(), 20);
+        assert_eq!(batches[1].chars().count(), 20);
+        assert_eq!(batches[2].chars().count(), 5);
+        assert_eq!(batches.concat(), text);
+    }
+
+    #[test]
+    fn keeps_short_text_in_one_batch() {
+        assert_eq!(split_batches("你好", 20), vec!["你好"]);
+        assert!(split_batches("   ", 20).is_empty());
+    }
+
+    #[test]
+    fn splits_emote_chains_without_breaking_tokens_or_raw_limit() {
+        // 14 个 [滑稽]：显示长度只有 14，但原始 56 个字符超过 B 站 54 的上限，
+        // 必须拆成两批，且不能把任何一个表情标记拆成半截。
+        let text = "[滑稽]".repeat(14);
+        let batches = split_batches(&text, 20);
+        assert!(batches.len() >= 2, "超过原始字符上限时应分批");
+        assert_eq!(batches.concat(), text);
+        for batch in &batches {
+            assert!(display_len(batch) <= 20);
+            assert!(batch.chars().count() <= CHAT_RAW_MAX);
+            // 不能把 [滑稽] 拆成半截：方括号必须成对出现
+            assert_eq!(batch.matches('[').count(), batch.matches(']').count());
+        }
+        assert_eq!(
+            batches
+                .iter()
+                .map(|batch| display_len(batch))
+                .sum::<usize>(),
+            14
+        );
+    }
+
+    #[test]
+    fn splits_mixed_text_by_both_limits() {
+        let text = format!("开头{}", "[doge]".repeat(20));
+        let batches = split_batches(&text, 20);
+        assert_eq!(batches.concat(), text);
+        for batch in &batches {
+            assert!(display_len(batch) <= 20);
+            assert!(batch.chars().count() <= CHAT_RAW_MAX);
+        }
+    }
+
+    #[test]
+    fn rejects_absurdly_long_total_input() {
+        let err = validate_total(&"字".repeat(CHAT_TOTAL_MAX + 1)).unwrap_err();
+        match err {
+            Error::Send { code, message } => {
+                assert_eq!(code, -2);
+                assert!(message.contains(&CHAT_TOTAL_MAX.to_string()));
+            }
+            other => panic!("错误类型不对: {other:?}"),
+        }
+        assert!(validate_total(&"字".repeat(CHAT_TOTAL_MAX)).is_ok());
+    }
+
+    #[test]
     fn counts_emote_tokens_as_one_char() {
         // 官方口径：一个 [表情] 算 1 个字，所以 20 个表情正好顶满 20 字
         assert_eq!(display_len("[滑稽]"), 1);
@@ -426,7 +568,10 @@ mod tests {
         match err {
             Error::Send { code, message } => {
                 assert_eq!(code, -2);
-                assert!(message.contains(&CHAT_RAW_MAX.to_string()), "错误里要写清字符上限");
+                assert!(
+                    message.contains(&CHAT_RAW_MAX.to_string()),
+                    "错误里要写清字符上限"
+                );
             }
             other => panic!("错误类型不对: {other:?}"),
         }
@@ -457,11 +602,7 @@ mod tests {
             ..Default::default()
         };
         let form = base_form(&creds, 42, &SendConfig::default(), "hi");
-        let get = |key: &str| {
-            form.iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone())
-        };
+        let get = |key: &str| form.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         assert_eq!(get("roomid").as_deref(), Some("42"));
         assert_eq!(get("csrf").as_deref(), Some("j"));
         assert_eq!(get("csrf_token").as_deref(), Some("j"));

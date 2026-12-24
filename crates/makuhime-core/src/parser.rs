@@ -12,6 +12,7 @@ use crate::model::{
     ChatEmoticon, EnterKind, Event, Gift, GuardLevel, LiveEvent, Medal, User, color_hex,
 };
 use crate::pb;
+use crate::room::AudienceMember;
 
 /// 解析一条原始消息。用于 `DANMU_MSG`、`SEND_GIFT_V2` 之类带 cmd 的消息体。
 pub fn parse(raw: &Value) -> Option<LiveEvent> {
@@ -863,6 +864,102 @@ fn parse_watched(raw: &Value) -> Option<LiveEvent> {
     })
 }
 
+/// 解析 ONLINE_RANK_V3 的 protobuf 在线榜快照。
+///
+/// 官方直播间会把 `data.pb` 解成 `GoldRankBroadcast`：只有 rank_type 为
+/// `online_rank` 的 `online_list` 才是「现在谁在线」（包含贡献值 0 的人）。
+/// `gold-rank` 是贡献榜，不能当成在线名单覆盖缓存，否则没投喂过的在线观众
+/// 会被挤掉，列表人数也会和在线人数对不上。
+pub fn parse_online_rank_v3(raw: &Value) -> Option<Vec<AudienceMember>> {
+    if raw.get("cmd")?.as_str()?.split(':').next() != Some("ONLINE_RANK_V3") {
+        return None;
+    }
+    let data = raw.get("data")?;
+    if let Some(pb) = data.get("pb").and_then(Value::as_str) {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(pb).ok()?;
+        return parse_online_rank_v3_pb(&bytes);
+    }
+    // 兼容 B 站偶尔直接下发 JSON 的情况。
+    let rank_type = data
+        .get("rank_type")
+        .and_then(Value::as_str)
+        .unwrap_or("online_rank");
+    if rank_type == "gold-rank" {
+        return None;
+    }
+    let list = data.get("online_list").or_else(|| data.get("list"));
+    let items = list.and_then(Value::as_array)?;
+    Some(
+        items
+            .iter()
+            .filter_map(crate::room::parse_audience_member)
+            .collect(),
+    )
+}
+
+fn parse_online_rank_v3_pb(bytes: &[u8]) -> Option<Vec<AudienceMember>> {
+    let rank_type = pb::string(bytes, 1).unwrap_or_default();
+    // gold-rank（贡献榜）不是在线名单；未知 rank_type 也只按 online_list 解析。
+    if rank_type == "gold-rank" {
+        return None;
+    }
+    let mut members = Vec::new();
+    for item in pb::messages(bytes, 3) {
+        if let Some(member) = parse_online_rank_v3_item(item) {
+            members.push(member);
+        }
+    }
+    Some(members)
+}
+
+fn parse_online_rank_v3_item(item: &[u8]) -> Option<AudienceMember> {
+    let uinfo = pb::message(item, 8).unwrap_or_default();
+    let base = pb::message(uinfo, 2).unwrap_or_default();
+    let uid = pb::varint(item, 1)
+        .or_else(|| pb::varint(uinfo, 1))
+        .unwrap_or_default();
+    let name = pb::string(base, 1)
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| pb::string(item, 4))?;
+    if uid == 0 {
+        return None;
+    }
+    let face = pb::string(base, 2)
+        .filter(|face| !face.is_empty())
+        .or_else(|| pb::string(item, 2))
+        .unwrap_or_default();
+    Some(AudienceMember {
+        rank: pb::varint(item, 5).unwrap_or_default() as u32,
+        uid,
+        name,
+        face,
+        score: pb::string(item, 3)
+            .and_then(|score| score.parse().ok())
+            .unwrap_or_default(),
+        guard_level: pb::varint(item, 6)
+            .unwrap_or_else(|| pb::path_varint(uinfo, &[6, 1]).unwrap_or_default())
+            as u8,
+        wealth_level: pb::path_varint(uinfo, &[4, 1]).unwrap_or_default() as u32,
+        medal: pb::message(uinfo, 3).and_then(parse_online_rank_v3_medal),
+    })
+}
+
+fn parse_online_rank_v3_medal(medal: &[u8]) -> Option<crate::room::AudienceMedal> {
+    let name = pb::string(medal, 1)?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(crate::room::AudienceMedal {
+        name,
+        level: pb::varint(medal, 2).unwrap_or_default() as u32,
+        guard_level: pb::varint(medal, 11).unwrap_or_default() as u8,
+        color_start: pb::varint(medal, 3).unwrap_or_default(),
+        color_end: pb::varint(medal, 4).unwrap_or_default(),
+        color_border: pb::varint(medal, 5).unwrap_or_default(),
+        is_light: pb::varint(medal, 9).unwrap_or_default() != 0,
+    })
+}
+
 fn parse_online_rank_count(raw: &Value) -> Option<LiveEvent> {
     let data = raw.get("data")?;
     let text = data
@@ -982,6 +1079,60 @@ mod tests {
             .filter(|line| !line.trim().is_empty())
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    #[test]
+    fn parses_online_rank_v3_online_list() {
+        let raw = serde_json::json!({
+            "cmd": "ONLINE_RANK_V3",
+            "data": {
+                "pb": "CgtvbmxpbmVfcmFuaxqXAQiZuNG1ARIjaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UveC5qcGcaATAiBllvaUhhbigBMAM4AEJZCJm40bUBEi8KBllvaUhhbhIjaHR0cHM6Ly9pMS5oZHNsYi5jb20vYmZzL2ZhY2UveC5qcGcgABocCgVsdW10dhAPGIbN+QUggP79ByiA/v0HSAFYAyICCAU="
+            }
+        });
+        let members = parse_online_rank_v3(&raw).expect("应解析出在线榜");
+        assert_eq!(members.len(), 1);
+        let member = &members[0];
+        assert_eq!(member.uid, 380_918_809);
+        assert_eq!(member.name, "YoiHan");
+        assert_eq!(member.rank, 1);
+        assert_eq!(member.guard_level, 3);
+        assert_eq!(member.wealth_level, 5);
+        let medal = member.medal.as_ref().unwrap();
+        assert_eq!(medal.name, "lumtv");
+        assert_eq!(medal.level, 15);
+        assert_eq!(medal.color_start, 12_478_086);
+        assert!(medal.is_light);
+    }
+
+    #[test]
+    fn gold_rank_v3_does_not_pose_as_online_roster() {
+        // gold-rank 是贡献榜，不是「现在谁在线」；拿它覆盖在线榜会把
+        // 没投喂过的在线观众全弄丢，还会让列表人数对不上在线人数。
+        let raw = serde_json::json!({
+            "cmd": "ONLINE_RANK_V3",
+            "data": {
+                "rank_type": "gold-rank",
+                "list": [{ "uid": 1001, "name": "投喂观众", "score": 50 }]
+            }
+        });
+        assert!(parse_online_rank_v3(&raw).is_none());
+    }
+
+    #[test]
+    fn online_rank_v3_empty_list_is_valid() {
+        // {1: "online_rank"}，没有 online_list，代表官方确认当前没有在线观众。
+        let raw = serde_json::json!({
+            "cmd": "ONLINE_RANK_V3",
+            "data": { "pb": "CgtvbmxpbmVfcmFuaw==" }
+        });
+        let members = parse_online_rank_v3(&raw).expect("空榜也是有效消息");
+        assert!(members.is_empty());
+    }
+
+    #[test]
+    fn ignores_non_online_rank_v3_messages() {
+        let raw = serde_json::json!({ "cmd": "DANMU_MSG" });
+        assert!(parse_online_rank_v3(&raw).is_none());
     }
 
     #[test]
