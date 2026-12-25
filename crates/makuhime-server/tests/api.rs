@@ -374,3 +374,58 @@ async fn tts_test_rejects_empty_and_oversized_text() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+/// 封面上传的请求体远超 axum 默认的 2MB：最大 20MB 的图片转成 data URL 约 27MB，
+/// 必须能走到 handler（此前会被 413 提前打回，WebKit 端表现为 `Load failed`）。
+#[tokio::test]
+async fn cover_upload_accepts_large_json_body() {
+    let data = "A".repeat(27 * 1024 * 1024);
+    let body = serde_json::json!({ "data": data }).to_string();
+    assert!(body.len() > 27 * 1024 * 1024);
+    let response = test_app()
+        .await
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rooms/1/cover")
+                .header("host", "127.0.0.1:3939")
+                .header("x-maku-token", TOKEN)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let message = value["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        !message.is_empty(),
+        "应进到封面处理逻辑并返回 JSON 错误，而不是 413 纯文本: {message}"
+    );
+}
+
+#[tokio::test]
+async fn cover_upload_over_limit_returns_json_413() {
+    let data = "A".repeat(40 * 1024 * 1024);
+    let body = serde_json::json!({ "data": data }).to_string();
+    let response = test_app()
+        .await
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/rooms/1/cover")
+                .header("host", "127.0.0.1:3939")
+                .header("x-maku-token", TOKEN)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(value["error"]["code"], "payload_too_large");
+}

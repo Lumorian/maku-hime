@@ -174,6 +174,10 @@ export class ApiError extends Error {
   }
 }
 
+interface ErrorPayload {
+  error?: { code?: unknown; message?: unknown; upstream?: unknown };
+}
+
 async function send<T>(base: string, path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${base}${path}`, {
     ...init,
@@ -184,14 +188,29 @@ async function send<T>(base: string, path: string, init?: RequestInit): Promise<
     },
   });
   const text = await response.text();
-  const payload = text ? JSON.parse(text) : null;
+  let payload: (ErrorPayload & T) | null = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text) as ErrorPayload & T;
+    } catch {
+      // 服务端可能直接吐纯文本错误（例如请求体过大时的 413），
+      // 不能把 JSON 解析异常原样抛给用户
+      if (!response.ok) {
+        throw new ApiError(`请求失败（HTTP ${response.status}）`, "http_error");
+      }
+      throw new ApiError("服务返回了无法解析的数据", "bad_response");
+    }
+  }
   if (!response.ok) {
+    const error = (payload as ErrorPayload | null)?.error;
     const message =
-      payload?.error?.message ?? `请求失败（HTTP ${response.status}）`;
+      typeof error?.message === "string"
+        ? error.message
+        : `请求失败（HTTP ${response.status}）`;
     throw new ApiError(
       message,
-      payload?.error?.code ?? "http_error",
-      typeof payload?.error?.upstream === "number" ? payload.error.upstream : null,
+      typeof error?.code === "string" ? error.code : "http_error",
+      typeof error?.upstream === "number" ? error.upstream : null,
     );
   }
   return payload as T;

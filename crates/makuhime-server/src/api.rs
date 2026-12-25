@@ -5,8 +5,9 @@
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -21,7 +22,17 @@ use serde_json::json;
 
 use crate::SharedState;
 
+/// 封面上传请求体的上限。
+///
+/// 前端把最大 20MB 的图片读成 data URL（base64 后约 27MB）再塞进 JSON，
+/// 这里给到 32MB 留足余量；用 axum 默认的 2MB 会让大部分图片在还没进
+/// handler 前就被 413 打回，上游连接提前断开时 WebKit 只会报 `Load failed`。
+const COVER_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 pub fn routes() -> Router<SharedState> {
+    let cover = Router::new()
+        .route("/api/rooms/{id}/cover", post(upload_room_cover))
+        .layer(DefaultBodyLimit::max(COVER_BODY_LIMIT));
     Router::new()
         .route("/api/health", get(health))
         .route("/api/state", get(state))
@@ -38,7 +49,6 @@ pub fn routes() -> Router<SharedState> {
             get(room_settings).post(update_room_settings),
         )
         .route("/api/rooms/{id}/areas", get(room_areas))
-        .route("/api/rooms/{id}/cover", post(upload_room_cover))
         .route("/api/rooms/{id}/emoticons", get(room_emoticons))
         .route("/api/send/emoticon", post(send_emoticon))
         .route("/api/history/{id}", get(history).delete(clear_history))
@@ -48,6 +58,7 @@ pub fn routes() -> Router<SharedState> {
         .route("/api/login/logout", post(logout))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/tts/test", post(tts_test))
+        .merge(cover)
 }
 
 // ---------------------------------------------------------------- 错误
@@ -333,8 +344,25 @@ async fn room_areas(
 async fn upload_room_cover(
     State(app): State<SharedState>,
     Path(_id): Path<u64>,
-    Json(body): Json<CoverRequest>,
+    payload: Result<Json<CoverRequest>, JsonRejection>,
 ) -> ApiResult<makuhime_core::manage::CoverOutcome> {
+    let Json(body) = match payload {
+        Ok(json) => json,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "封面图片太大，请压缩到 20MB 以内",
+            ));
+        }
+        Err(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "请求格式不正确",
+            ));
+        }
+    };
     let data = body
         .data
         .as_deref()
